@@ -7,7 +7,7 @@ it, and shares almost nothing with this.
 
 ## What there is
 
-**Images.** CI publishes five to this repository's container registry once it
+**Images.** CI publishes seven to this repository's container registry once it
 has passed on a commit (`.github/workflows/images.yml`):
 
 | Image | Is |
@@ -17,6 +17,8 @@ has passed on a commit (`.github/workflows/images.yml`):
 | `ghcr.io/<owner>/outturn-runtime` | The WASM sandbox agents run in |
 | `ghcr.io/<owner>/outturn-ui` | The built UI on a static file server, carrying `/v1` through to the API |
 | `ghcr.io/<owner>/outturn-heic` | The HEIC converter, optional: run it to accept phone photos ([heic.md](heic.md)) |
+| `ghcr.io/<owner>/outturn-pdf-renderer` | The PDF renderer, optional: run it to let agents make PDFs ([pdf-rendering.md](pdf-rendering.md)) |
+| `ghcr.io/<owner>/outturn-pdf-renderer-cjk` | The PDF renderer with CJK fonts, run instead of the one above where documents are written in Chinese, Japanese or Korean |
 
 Each push to main is tagged with its full commit SHA; a release tag `v1.2.0`
 publishes `1.2.0` as well. There is no `latest`. A weekly job
