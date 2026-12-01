@@ -1,8 +1,8 @@
 # Keeps the registry to what somebody might still deploy.
 #
-# Every push to main publishes four images tagged by commit, and nothing ever
+# Every push to main publishes seven images tagged by commit, and nothing ever
 # removes one, so the registry grows by a build a commit forever. Once a week
-# this deletes, for each of the four packages:
+# this deletes, for each of the seven packages:
 #
 # - every untagged version -- orphans, since images.yml pushes one manifest per
 #   tag and no attestations, so nothing tagged depends on an untagged one;
@@ -55,7 +55,7 @@ jobs:
           else
             base="/users/$OWNER"
           fi
-          for tier in api gateway runtime ui; do
+          for tier in api gateway runtime ui heic pdf-renderer pdf-renderer-cjk; do
             pkg="$base/packages/container/outturn-$tier"
             if ! gh api "$pkg" >/dev/null 2>&1; then
               echo "outturn-$tier: not published yet"
