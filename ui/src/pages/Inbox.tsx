@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { AlarmClock, ArrowLeft, ArrowUpCircle, Boxes, Clock, Inbox as InboxIcon, ListChecks, MessageSquare } from 'lucide-react'
 
-import ApprovalPrompt, { type Bound } from '../components/ApprovalPrompt'
+import ApprovalPrompt, { type AlsoRequest, type Bound } from '../components/ApprovalPrompt'
 import { moneyOf, riskOf } from '../lib/money'
 import { followUpOf, type ActionItem } from '../lib/actions'
 import { ApiError } from '../lib/api'
@@ -397,6 +397,10 @@ function ApprovalDetail({ item, onAnswered }: { item: ActionItem; onAnswered: ()
           followup: followUpOf(item),
           risk: riskOf(p),
           money: moneyOf(p),
+          method: typeof p.method === 'string' ? p.method : null,
+          host: typeof p.host === 'string' ? p.host : null,
+          path: typeof p.path === 'string' ? p.path : null,
+          also: Array.isArray(p.also) ? (p.also as AlsoRequest[]) : null,
         }}
         onAnswered={onAnswered}
       />

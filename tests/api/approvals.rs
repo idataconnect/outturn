@@ -1161,3 +1161,149 @@ async fn an_approval_shows_the_values_it_approves() {
 
     h.db.cleanup().await;
 }
+
+/// Every gated call a turn makes is held under the one approval the first
+/// raised, and answered with it (docs/approvals.md, "Approval sets"). The
+/// second and third calls of a turn used to be told somebody had been asked
+/// about them while nothing held them, so each approval let one write through
+/// and the agent had to make the rest again.
+#[tokio::test]
+async fn the_gated_calls_of_one_turn_are_one_approval() {
+    let h = harness_or_skip!();
+    let acme = h.make_workspace("Acme", "acme").await;
+    let admin = h
+        .login_as("admin@acme.example", None, Some((acme, "admin")))
+        .await;
+
+    let write_file = "---\napproval:\n  requires: write\n  matches: PUT /values/{range}\n  binds: [range]\n---\n\n# write\n";
+    let (status, body) = post_with_cookie(
+        &h,
+        "/v1/skills",
+        &admin,
+        &serde_json::json!({
+            "slug": "sheets",
+            "name": "Sheets",
+            "body": "Read write.md before writing.",
+            "hosts": ["sheets.example.test"],
+            "files": [{ "path": "write.md", "content": write_file }],
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let skill = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) =
+        post_with_cookie(&h, &format!("/v1/skills/{skill}/hosts/approve"), &admin, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (agent, session) = a_held_conversation(&h, acme, &admin).await;
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/agents/{agent}/skills"))
+        .header("cookie", format!("outturn_session={admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(format!(r#"[{{"skill_id":"{skill}"}}]"#)))
+        .unwrap();
+    let (status, body) = h.send(req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (job, lease) = a_running_turn(&h, acme, agent, session).await;
+    let refuse = |range: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/work/gated")
+            .header("authorization", format!("Bearer {TEST_RUNTIME_KEY}"))
+            .header(outturn::api::work::LEASE_HEADER, lease.to_string())
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "session_id": session,
+                    "job_id": job,
+                    "method": "PUT",
+                    "host": "sheets.example.test",
+                    "path": format!("/values/{range}"),
+                    "url": format!("https://sheets.example.test/values/{range}"),
+                    "body": r#"{"values":[[1]]}"#,
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    // Three calls in one turn, the third a retry of the first.
+    let mut items_raised = Vec::new();
+    for range in ["A6", "D6", "A6"] {
+        let (status, body) = h.send(refuse(range)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let raised: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(raised["park"], true, "{body}");
+        assert_eq!(raised["held"], true, "{body}");
+        items_raised.push(raised["item_id"].as_str().unwrap().to_string());
+    }
+    assert!(
+        items_raised.iter().all(|i| *i == items_raised[0]),
+        "each call raised its own approval: {items_raised:?}"
+    );
+
+    // One question, listing both requests; the retry is not a third.
+    let (_, body) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    let queue = items(&body);
+    assert_eq!(queue.len(), 1, "{body}");
+    assert_eq!(queue[0]["payload"]["path"], "/values/A6", "{body}");
+    let also = queue[0]["payload"]["also"].as_array().expect("also");
+    assert_eq!(also.len(), 1, "{body}");
+    assert_eq!(also[0]["path"], "/values/D6", "{body}");
+    assert_eq!(
+        also[0]["binds"],
+        serde_json::json!([{ "field": "range", "value": "D6" }]),
+        "{body}"
+    );
+    let held: Vec<String> =
+        sqlx::query_scalar("select url from held_requests where item_id = $1::uuid order by id")
+            .bind(&items_raised[0])
+            .fetch_all(&h.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        held,
+        [
+            "https://sheets.example.test/values/A6",
+            "https://sheets.example.test/values/D6"
+        ]
+    );
+
+    // The conversation's card lists them too.
+    let (_, body) = get_with_cookie(
+        &h,
+        &format!("/v1/agent-sessions/{session}/messages"),
+        &admin,
+    )
+    .await;
+    let history: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        history["awaiting"]["also"][0]["path"], "/values/D6",
+        "{body}"
+    );
+
+    // One yes approves both.
+    let (status, body) = post_with_cookie(
+        &h,
+        &format!("/v1/approvals/{}/answer", items_raised[0]),
+        &admin,
+        r#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let states: Vec<String> =
+        sqlx::query_scalar("select state from held_requests where item_id = $1::uuid order by id")
+            .bind(&items_raised[0])
+            .fetch_all(&h.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(states, ["approved", "approved"]);
+
+    h.db.cleanup().await;
+}

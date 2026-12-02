@@ -413,6 +413,22 @@ pub trait ActionStore: Send + Sync {
         session_id: Uuid,
     ) -> Result<Option<ActionItem>, ActionError>;
 
+    /// Adds a request to an open approval: its description to the item's
+    /// `also`, and the request itself held under the item, so answering the
+    /// item answers it too. Written together, so a person is never shown a
+    /// request that would not be sent, nor one sent that they were not shown.
+    /// Whoever is waiting on the item is told it changed.
+    ///
+    /// False where the item is no longer open: it was answered meanwhile, and
+    /// the request has to be asked about on its own.
+    async fn join_approval(
+        &self,
+        workspace_id: Uuid,
+        item_id: Uuid,
+        entry: serde_json::Value,
+        held: crate::held::NewHeld,
+    ) -> Result<bool, ActionError>;
+
     /// What became of one item that is no longer open, if it was ever this
     /// person's to answer.
     ///

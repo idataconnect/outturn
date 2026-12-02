@@ -522,6 +522,77 @@ the design above, and why:
   person is asked.
 - How many approvals of one kind make the policy link worth showing.
 
+## Approval sets
+
+Built. Every gated call a turn makes is held under one approval, and a person
+approves or declines them together.
+
+### What went wrong before it
+
+A conversation had one pending approval, and a second gated call in the same
+turn was answered with that one's item -- but nothing held it. All three calls
+of a turn that wrote a spreadsheet row in three pieces were told "Somebody has
+been asked to approve it", and only the first had been. Each approval let one
+write through, the agent saw the other two still refused, and the person
+answering was asked "approve this?" three times for one row, with nothing to
+approve between asks. Seen on 2026-12-02.
+
+### The design
+
+**One approval per turn, listing every request.** A gated call whose turn has
+an approval open joins it (`gated::join`): it is held under the same item, and
+its method, host, path, bound fields and amount go into the item's `also`, both
+in one transaction (`ActionStore::join_approval`), so a person is never shown a
+request that would not be sent, nor one sent that they were not shown. The
+card in the conversation and the inbox list each request, in the order made,
+and offer *Approve all* and *Decline all*.
+
+**All or nothing.** There is no approving some of a set. The platform cannot
+tell whether three writes depend on each other -- whether the second reads
+what the first wrote -- so it does not let a person pick a subset whose
+meaning it cannot judge. Somebody who wants only part declines, says why in
+the note, and the agent tries again. A decline is recorded once, after the
+calls it answers, as for a single request; each call's card in the
+conversation reads "Declined by ...", and the model reads the record and its
+note beside the refusals it covers.
+
+**In order, and stopped at the first that does not go through.** The runtime
+sends a set's requests in the order they were made (`held_requests` ordered by
+id, which rides on UUIDv7). Once one is not answered below 400 -- refused, not
+sent, no answer, or a 4xx or 5xx -- the rest of that approval are not sent and
+are reported as refused (`egress::held::EARLIER_FAILED`), which puts each in
+front of a person again as *approved, but could not be sent*. The model reads,
+call by call, what went, what failed and what was not tried. Separate requests
+are never atomic from outside the service; what this promises is that a person
+approved exactly this sequence and is told exactly how far it got. Where a
+service offers one request for several changes -- a spreadsheet's batch update
+-- a skill should offer that instead, which is one approval and one write.
+
+**Joined only where the same people would answer.** A call joins only an
+approval raised by its own turn, for the same `requires`, routed at the same
+risk (`routed` on the item). Otherwise nothing holds it, and the runtime tells
+the guest so -- that it was not sent and is to be made again once the open one
+is answered -- without the gated mark, since no answer will ever be put in its
+place. A retry of a request already held under the approval, the same method,
+URL and body, is not held twice.
+
+**Shown as waiting, then as answered.** A held call's card says "Waiting for
+approval" and the request, never the refusal's own words, which are written
+for the model and say "error". Once somebody answers, the card says who
+approved or declined it. The browser takes that from the first approval
+recorded after the call (`withAnswers`), since one approval answers every call
+its turn held.
+
+### Not settled
+
+- The inbox learns of an item when it is raised, before the rest of the turn's
+  calls join it. Someone answering in that moment approves the set as it was
+  then; the calls that come after find no open approval and raise their own.
+  Nothing is sent that was not shown, but the turn asks twice. Answering with
+  the number of requests seen, refused where it differs, would close it.
+- Whether a request that never left should hold back the rest of its set until
+  it is tried again, rather than stopping them at once.
+
 ## A ceiling, rather than a rule per operation
 
 Everything above is opt-in by whoever documents an operation, and that is right

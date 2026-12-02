@@ -84,6 +84,11 @@ pub struct Raised {
     pub item_id: Option<Uuid>,
     /// Whether the turn should park at its next boundary.
     pub park: bool,
+    /// Whether this request is held, to be sent once the item is answered.
+    /// False where another approval is open in the conversation that it could
+    /// not join, so nothing will send it: the guest is told to make it again
+    /// once that one is answered rather than that it is waiting.
+    pub held: bool,
 }
 
 /// Raises an approval for a refused request, if it really is gated.
@@ -197,13 +202,11 @@ pub async fn raise(
     );
     let unit = outturn_core::egress::grant::unit(gate, &input.path, input.body.as_deref());
 
-    // One pending approval per conversation. Without this an agent that retries
-    // a refused call in the same round raises a second identical question, and
-    // the person answering cannot tell which is which.
-    //
-    // Per conversation rather than per act, and that is the wider of the two on
-    // purpose: the turn is about to park either way, so a second act's question
-    // would sit unanswerable behind the first until somebody cleared it. Asked
+    // One pending approval per conversation, covering every gated call its
+    // turn made (docs/approvals.md, "Approval sets"). A second call of the same
+    // turn joins the open approval rather than raising a question of its own,
+    // and a person approves or declines them together; a retry of a call
+    // already held under it is the same request, and is not held twice. Asked
     // through the hold, which is what says a request is still open.
     if let Some(existing) = state
         .actions
@@ -211,9 +214,22 @@ pub async fn raise(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     {
+        let held = join(
+            &state,
+            &payload,
+            &existing,
+            gate,
+            Joining {
+                method: &method,
+                shape: &shape,
+                input: &input,
+            },
+        )
+        .await?;
         return Ok(Json(Raised {
             item_id: Some(existing.id),
             park: true,
+            held,
         }));
     }
 
@@ -338,6 +354,9 @@ pub async fn raise(
         "host": input.host,
         "path": input.path,
         "shape": shape,
+        // Who it was routed to, as a risk, so a request joining it later is
+        // joined only where it would have been asked of the same people.
+        "routed": risk,
     });
     // What the approver is actually approving: the fields the grant will be
     // keyed on, with the values this request carries. Without them a person was
@@ -415,9 +434,14 @@ pub async fn raise(
                 .ok()
                 .flatten()
             {
+                // Not joined: another call raised the question between the
+                // check above and this write, and this request is held under
+                // nothing. Said as not held, so the guest makes it again once
+                // that question is answered rather than believing it waits.
                 return Ok(Json(Raised {
                     item_id: Some(existing.id),
                     park: true,
+                    held: false,
                 }));
             }
             return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
@@ -467,10 +491,142 @@ pub async fn raise(
     Ok(Json(Raised {
         item_id: Some(item),
         park: true,
+        held: true,
     }))
 }
 
 /// The policy in trial that would have approved this request, if one would.
+/// A refused request, as `join` needs it.
+struct Joining<'a> {
+    method: &'a str,
+    shape: &'a str,
+    input: &'a Refused,
+}
+
+/// Holds a refused request under the approval already open in its
+/// conversation, where it belongs there; true if it is held under it, then or
+/// already.
+///
+/// It belongs where the open approval was raised by the same turn, for the
+/// same `requires`, and routed to the same people -- so whoever answers may
+/// answer for it too. Otherwise it is held under nothing and the guest is told
+/// to make the call again once the open one is answered: the old answer, which
+/// told it the request was waiting, sent nobody anything and left the model
+/// waiting on an approval nobody had been asked for.
+///
+/// A runtime that relays only the shape has nothing to hold, and its approval
+/// grants for the turn as before, so it is answered as held.
+async fn join(
+    state: &ApiState,
+    payload: &super::worker::ChatTurnPayload,
+    existing: &super::actions::ActionItem,
+    gate: &outturn_core::egress::gate::Gate,
+    joining: Joining<'_>,
+) -> Result<bool, ApiError> {
+    let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let input = joining.input;
+    let Some(url) = input.url.clone() else {
+        return Ok(true);
+    };
+    let same_turn = existing.payload.get("job_id").and_then(|v| v.as_str())
+        == Some(input.job_id.to_string().as_str());
+    if !same_turn || existing.kind != format!("approval.{}", gate.requires) {
+        return Ok(false);
+    }
+
+    // The same request held twice would be sent twice. Compared as it would
+    // be sent, not by its shape alone: two charges of one amount to one
+    // booking are one shape, and a guest making both meant both.
+    let already: bool = sqlx::query_scalar(
+        "select exists (select 1 from held_requests \
+         where workspace_id = $1 and item_id = $2 and method = $3 and url = $4 \
+           and body is not distinct from $5)",
+    )
+    .bind(payload.workspace_id)
+    .bind(existing.id)
+    .bind(joining.method)
+    .bind(&url)
+    .bind(&input.body)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| internal(e.to_string()))?;
+    if already {
+        return Ok(true);
+    }
+
+    let skills = {
+        use super::skill::SkillStore as _;
+        super::skill::PostgresSkillStore::new(state.pool.clone())
+            .resolve_for_agent(payload.workspace_id, payload.agent_id)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let assessed = match &skills {
+        Ok(skills) => {
+            assess(
+                state,
+                payload.workspace_id,
+                skills,
+                gate,
+                input.body.as_deref(),
+            )
+            .await
+        }
+        Err(why) => Err(format!("the agent's skills: {why}")),
+    };
+    let risk = route_risk(&assessed, gate);
+    // An approval raised before it recorded who it was routed to is not
+    // joined: whether the same people would be asked cannot be told.
+    if existing.payload.get("routed") != Some(&serde_json::json!(risk)) {
+        return Ok(false);
+    }
+
+    let mut entry = serde_json::json!({
+        "method": joining.method,
+        "host": input.host,
+        "path": input.path,
+        "shape": joining.shape,
+        "binds": bound_values(gate, &input.path, input.body.as_deref()),
+    });
+    if let Ok(Some(a)) = &assessed {
+        entry["risk"] = serde_json::json!(a.risk);
+        if let Some(money) = &a.money {
+            entry["money"] = serde_json::to_value(money).unwrap_or_default();
+            entry["money"]["field"] = serde_json::json!(a.field);
+        }
+    }
+    let held = super::held::NewHeld {
+        workspace_id: payload.workspace_id,
+        item_id: existing.id,
+        session_id: payload.session_id,
+        job_id: input.job_id,
+        requires: gate.requires.clone(),
+        shape: joining.shape.to_string(),
+        operation: input.operation.clone(),
+        method: joining.method.to_string(),
+        url,
+        headers: input.headers.clone(),
+        body: input.body.clone(),
+        asker: super::worker::asker_for(&state.pool, payload)
+            .await
+            .map_err(|e| internal(e.to_string()))?,
+    };
+    let joined = state
+        .actions
+        .join_approval(payload.workspace_id, existing.id, entry, held)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
+    if joined {
+        tracing::info!(
+            workspace_id = %payload.workspace_id,
+            session_id = %payload.session_id,
+            item_id = %existing.id,
+            "a gated request joined the approval its turn had already raised"
+        );
+    }
+    Ok(joined)
+}
+
 async fn trial_verdict(
     state: &ApiState,
     payload: &super::worker::ChatTurnPayload,
@@ -598,6 +754,12 @@ pub fn answerable(item: &super::actions::ActionItem) -> serde_json::Value {
         // conversation says what the inbox says.
         "risk": item.payload.get("risk"),
         "money": item.payload.get("money"),
+        // The rest of an approval set, and the first request's own address to
+        // list it beside them.
+        "method": item.payload.get("method"),
+        "host": item.payload.get("host"),
+        "path": item.payload.get("path"),
+        "also": item.payload.get("also"),
     })
 }
 

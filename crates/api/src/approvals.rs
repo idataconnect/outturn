@@ -422,6 +422,11 @@ pub async fn answer(
                     answered_by: Some(claims.subject),
                     answered_by_name: who.as_ref().map(|u| u.display_name.as_str()),
                     note: input.note.as_deref(),
+                    requests: 1 + item
+                        .payload
+                        .get("also")
+                        .and_then(|a| a.as_array())
+                        .map_or(0, Vec::len),
                 },
             )
             .await;

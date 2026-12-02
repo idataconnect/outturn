@@ -494,6 +494,45 @@ impl ActionStore for PostgresActionStore {
         Ok(count)
     }
 
+    async fn join_approval(
+        &self,
+        workspace_id: Uuid,
+        item_id: Uuid,
+        entry: serde_json::Value,
+        held: crate::held::NewHeld,
+    ) -> Result<bool, ActionError> {
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let updated = sqlx::query(
+            "update action_items \
+             set payload = jsonb_set(payload, '{also}', \
+                                     coalesce(payload->'also', '[]'::jsonb) || jsonb_build_array($3::jsonb)) \
+             where workspace_id = $1 and id = $2 and state = 'pending'",
+        )
+        .bind(workspace_id)
+        .bind(item_id)
+        .bind(&entry)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(false);
+        }
+        crate::held::hold(&mut *tx, held).await.map_err(internal)?;
+        let targets = targets_of(&mut tx, workspace_id, item_id).await?;
+        announce(
+            &mut tx,
+            workspace_id,
+            &Delivery::Targeted {
+                item_ids: vec![item_id],
+                targets,
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
+    }
+
     async fn approval_on_session(
         &self,
         workspace_id: Uuid,

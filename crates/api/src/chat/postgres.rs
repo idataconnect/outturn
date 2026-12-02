@@ -970,6 +970,7 @@ impl ChatStore for PostgresChatStore {
                 "answered_by": answer.answered_by,
                 "answered_by_name": answer.answered_by_name,
                 "note": answer.note,
+                "requests": answer.requests,
             }
         });
 
@@ -978,11 +979,19 @@ impl ChatStore for PostgresChatStore {
         // later is told what happened rather than inferring it from a refusal
         // that stopped repeating.
         let who = answer.answered_by_name.unwrap_or("somebody");
+        // "this charge", or for an approval set "both charge requests" or "all
+        // 3 write requests", so a decline reads as covering every call it
+        // answered.
+        let what = match answer.requests {
+            0 | 1 => format!("this {}", answer.requires),
+            2 => format!("both {} requests", answer.requires),
+            n => format!("all {n} {} requests", answer.requires),
+        };
         let content = match (answer.approved, answer.note) {
             (true, Some(note)) if !note.trim().is_empty() => {
-                format!("{who} approved this {}: {note}", answer.requires)
+                format!("{who} approved {what}: {note}")
             }
-            (true, _) => format!("{who} approved this {}.", answer.requires),
+            (true, _) => format!("{who} approved {what}."),
             // A decline carries an instruction where an approval needs none.
             // Lifting the hold is what lets the conversation carry on -- holding
             // it up suspended every later turn in the session, with the item
@@ -997,15 +1006,9 @@ impl ChatStore for PostgresChatStore {
             // line: a decline mints no grant, so a retry raises a fresh approval
             // rather than slipping past.
             (false, Some(note)) if !note.trim().is_empty() => {
-                format!(
-                    "{who} declined this {}: {note}\n\n{DECLINED_GUIDANCE}",
-                    answer.requires
-                )
+                format!("{who} declined {what}: {note}\n\n{DECLINED_GUIDANCE}")
             }
-            (false, _) => format!(
-                "{who} declined this {}.\n\n{DECLINED_GUIDANCE}",
-                answer.requires
-            ),
+            (false, _) => format!("{who} declined {what}.\n\n{DECLINED_GUIDANCE}"),
         };
 
         let row = sqlx::query(

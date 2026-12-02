@@ -187,3 +187,39 @@ describe('what an approval is for', () => {
     expect(screen.getByText(/^4000/).textContent).toBe('4000 (£40.00)')
   })
 })
+
+/// Every gated call a turn makes is one approval, listed request by request.
+describe('a set of requests', () => {
+  beforeEach(() => answer.mockClear())
+
+  it('lists each request in order and answers them together', async () => {
+    show({
+      item_id: 'set-1',
+      requires: 'write',
+      reason: 'PUT /a on sheets.example.com needs approval',
+      method: 'PUT',
+      host: 'sheets.example.com',
+      path: '/a',
+      binds: [{ field: 'range', value: 'A6:B6' }],
+      also: [
+        {
+          method: 'PUT',
+          host: 'sheets.example.com',
+          path: '/b',
+          binds: [{ field: 'range', value: 'D6' }],
+        },
+      ],
+    })
+    expect(
+      screen.getByText('Two requests, approved or declined together and sent in this order.'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('PUT /a')).toBeInTheDocument()
+    expect(screen.getByText('PUT /b')).toBeInTheDocument()
+    expect(screen.getByText('A6:B6')).toBeInTheDocument()
+    expect(screen.getByText('D6')).toBeInTheDocument()
+    expect(screen.queryByText(/needs approval$/)).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Approve both' }))
+    expect(answer).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: 'Decline both' })).toBeInTheDocument()
+  })
+})
