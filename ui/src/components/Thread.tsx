@@ -92,6 +92,8 @@ const NO_CONNECTIONS: ConnectionUsed[] = []
 type ApprovalRecord = {
   requires: string
   approved: boolean
+  /** How many requests it answered: more than one for an approval set. */
+  requests?: number
   answered_by_name?: string | null
   note?: string | null
 }
@@ -568,15 +570,25 @@ function AssistantMessage() {
           className={`my-2 w-full rounded-lg border px-4 py-2 text-xs ${
             approval.approved
               ? 'border-green-300 bg-green-50 text-green-900 dark:border-green-900 dark:bg-green-950/40 dark:text-green-200'
-              : 'border-red-300 bg-red-50 text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200'
+              : // A decision, not a failure: drawn plainly rather than in red.
+                'border-surface-300 bg-surface-50 text-surface-800 dark:border-surface-700 dark:bg-surface-800 dark:text-surface-200'
           }`}
         >
           <p className="mb-1 text-[10px] font-medium tracking-wide uppercase">
             {approval.approved ? 'Approved' : 'Declined'}
           </p>
           <p>
-            {who} {approval.approved ? 'approved' : 'declined'} this{' '}
-            <span className="font-mono">{approval.requires}</span>.
+            {who} {approval.approved ? 'approved' : 'declined'}{' '}
+            {(approval.requests ?? 1) > 1 ? (
+              <>
+                {approval.requests === 2 ? 'both' : `all ${approval.requests}`}{' '}
+                <span className="font-mono">{approval.requires}</span> requests.
+              </>
+            ) : (
+              <>
+                this <span className="font-mono">{approval.requires}</span>.
+              </>
+            )}
           </p>
           {approval.note && approval.note.trim() !== '' && (
             <p className="mt-1 italic">{approval.note}</p>
