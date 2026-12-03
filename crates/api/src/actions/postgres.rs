@@ -494,6 +494,20 @@ impl ActionStore for PostgresActionStore {
         Ok(count)
     }
 
+    async fn announce_item(&self, workspace_id: Uuid, item_id: Uuid) -> Result<(), ActionError> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let targets = targets_of(&mut conn, workspace_id, item_id).await?;
+        announce(
+            &mut conn,
+            workspace_id,
+            &Delivery::Targeted {
+                item_ids: vec![item_id],
+                targets,
+            },
+        )
+        .await
+    }
+
     async fn join_approval(
         &self,
         workspace_id: Uuid,

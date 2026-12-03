@@ -303,6 +303,21 @@ pub async fn answer(
     )
     .await?;
 
+    // Not while the turn that raised it is still running: until it parks, the
+    // rest of its gated calls may yet join the approval (docs/approvals.md,
+    // "Approval sets"), and a yes now would answer only the part shown so far.
+    // Too early rather than a conflict, so a client can say it is waiting for
+    // the agent to finish its step and offer the question again once it has.
+    if super::gated::gathering(&state.pool, &item)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err((
+            StatusCode::TOO_EARLY,
+            "the agent is still finishing the step this approval is for".to_string(),
+        ));
+    }
+
     let held: Option<Uuid> = item
         .payload
         .get("inhibitor_id")

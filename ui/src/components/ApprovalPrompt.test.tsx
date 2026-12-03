@@ -223,3 +223,26 @@ describe('a set of requests', () => {
     expect(screen.getByRole('button', { name: 'Decline both' })).toBeInTheDocument()
   })
 })
+
+/// An approval whose turn is still running cannot be answered yet: more of its
+/// requests may join it. Said as waiting, never as a failure.
+describe('an approval still gathering', () => {
+  beforeEach(() => answer.mockClear())
+
+  it('offers no answer and says why', () => {
+    show({ item_id: 'g-1', requires: 'write', gathering: true })
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Decline' })).toBeDisabled()
+    expect(screen.getByText(/Waiting for the agent to finish this step/)).toBeInTheDocument()
+  })
+
+  it('reads a too-early answer as waiting, not as an error', async () => {
+    const { ApiError } = await import('../lib/api')
+    answer.mockRejectedValueOnce(new ApiError(425, 'still finishing', 'too_early'))
+    show({ item_id: 'g-2', requires: 'write' })
+    await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText(/Waiting for the agent to finish this step/)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  })
+})

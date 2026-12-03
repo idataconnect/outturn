@@ -401,6 +401,7 @@ function ApprovalDetail({ item, onAnswered }: { item: ActionItem; onAnswered: ()
           host: typeof p.host === 'string' ? p.host : null,
           path: typeof p.path === 'string' ? p.path : null,
           also: Array.isArray(p.also) ? (p.also as AlsoRequest[]) : null,
+          gathering: p.gathering === true,
         }}
         onAnswered={onAnswered}
       />

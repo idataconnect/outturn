@@ -583,13 +583,23 @@ approved or declined it. The browser takes that from the first approval
 recorded after the call (`withAnswers`), since one approval answers every call
 its turn held.
 
+**Answered only once the turn has stopped.** The inbox learns of an item when
+it is raised, before the rest of its turn's calls have joined. An answer then
+would approve the part shown so far, and the calls after it would find no open
+approval and raise their own, splitting one step into two questions. So while
+the turn that raised it is running the item is marked `gathering` in the queue
+(`gated::mark_gathering`), the inbox shows it with its buttons disabled and
+"Waiting for the agent to finish this step", and an answer is refused as too
+early (425, `too_early`), which the card shows the same way rather than as a
+failure. When the turn parks the item is announced again, the inbox reads the
+whole set, and the buttons -- which name how many requests they answer --
+come back. A click is never repeated on the person's behalf, since what they
+would approve may have grown. The conversation's card is unaffected: it
+appears only once the turn has parked. A turn that dies before parking leaves
+its job not running, so the item becomes answerable rather than stuck.
+
 ### Not settled
 
-- The inbox learns of an item when it is raised, before the rest of the turn's
-  calls join it. Someone answering in that moment approves the set as it was
-  then; the calls that come after find no open approval and raise their own.
-  Nothing is sent that was not shown, but the turn asks twice. Answering with
-  the number of requests seen, refused where it differs, would close it.
 - Whether a request that never left should hold back the rest of its set until
   it is tried again, rather than stopping them at once.
 

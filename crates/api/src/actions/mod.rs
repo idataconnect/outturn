@@ -421,6 +421,11 @@ pub trait ActionStore: Send + Sync {
     ///
     /// False where the item is no longer open: it was answered meanwhile, and
     /// the request has to be asked about on its own.
+    /// Tells whoever is waiting on an item that it changed, without changing
+    /// it: an approval whose turn has just parked has become answerable, and
+    /// an inbox showing it as still gathering has to read it again.
+    async fn announce_item(&self, workspace_id: Uuid, item_id: Uuid) -> Result<(), ActionError>;
+
     async fn join_approval(
         &self,
         workspace_id: Uuid,

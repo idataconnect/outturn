@@ -1288,7 +1288,29 @@ async fn the_gated_calls_of_one_turn_are_one_approval() {
         "{body}"
     );
 
-    // One yes approves both.
+    // Not answerable while the turn runs: more of its calls may yet join. The
+    // inbox is told so, and an answer is refused as too early.
+    assert_eq!(queue[0]["payload"]["gathering"], true, "{body}");
+    let (status, body) = post_with_cookie(
+        &h,
+        &format!("/v1/approvals/{}/answer", items_raised[0]),
+        &admin,
+        r#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_EARLY, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["code"], "too_early", "{body}");
+
+    // Once the turn parks, it is answerable, and one yes approves both.
+    outturn::jobs::park(&h.db.pool, job, Some(lease))
+        .await
+        .expect("park");
+    let (_, body) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    assert!(
+        items(&body)[0]["payload"].get("gathering").is_none(),
+        "{body}"
+    );
     let (status, body) = post_with_cookie(
         &h,
         &format!("/v1/approvals/{}/answer", items_raised[0]),

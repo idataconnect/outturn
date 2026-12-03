@@ -18,6 +18,7 @@ import {
 } from '../lib/autoApproval'
 import { ruleLink } from '../lib/approvalRules'
 import { show, type FieldMoney, type Risk } from '../lib/money'
+import { ApiError } from '../lib/api'
 import { useHasAuthority } from '../lib/session'
 import RiskBadge from './RiskBadge'
 
@@ -165,6 +166,9 @@ export default function ApprovalPrompt({
     /** The other requests the same turn made, approved or declined with this
      *  one. */
     also?: AlsoRequest[] | null
+    /** The turn that raised it is still running, so more requests may yet
+     *  join it and it cannot be answered. */
+    gathering?: boolean | null
   }
   onAnswered: () => void
 }) {
@@ -178,6 +182,12 @@ export default function ApprovalPrompt({
   }
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | null>(null)
+  // Answered too early: the API said the turn was still running. Shown as
+  // waiting, like `gathering`, until the caller hands over a fresh read of the
+  // approval -- a new object, which the inbox makes when the turn parks.
+  const [early, setEarly] = useState(false)
+  useEffect(() => setEarly(false), [approval])
+  const waiting = approval.gathering === true || early
 
   // A workspace that keeps saying yes to the same act is offered a policy for
   // it -- a link, never a box ticked on the way past, since a policy is its own
@@ -241,16 +251,24 @@ export default function ApprovalPrompt({
       }
       onAnswered()
     } catch (e) {
+      setBusy(false)
+      // Not a failure: the agent has not finished the step, and more requests
+      // may join. The question is offered again once the inbox reads it as
+      // complete; the click is not repeated for them, since what they would
+      // approve may have grown.
+      if (e instanceof ApiError && e.code === 'too_early') {
+        setEarly(true)
+        return
+      }
       // Left on screen rather than swallowed: the turn is still held, and a
       // button that appeared to do nothing is how somebody concludes the
       // conversation is broken.
       setFailed(e instanceof Error ? e.message : 'that could not be sent')
-      setBusy(false)
     }
   }
 
   return (
-    <div className="my-3 rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950/40">
+    <div className="my-3 rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-700/60 dark:bg-surface-800">
       <div className="flex items-start gap-3">
         <ShieldQuestion
           size={16}
@@ -324,7 +342,7 @@ export default function ApprovalPrompt({
           <div className="mt-2 flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || waiting}
               onClick={() => answer(true)}
               className="rounded-md bg-brand-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
             >
@@ -340,7 +358,7 @@ export default function ApprovalPrompt({
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || waiting}
               onClick={() => answer(false)}
               className="rounded-md border border-surface-300 px-2.5 py-1 text-xs font-medium text-surface-700 hover:bg-surface-50 disabled:opacity-50 dark:border-surface-700 dark:text-surface-300 dark:hover:bg-surface-800"
             >
@@ -353,6 +371,13 @@ export default function ApprovalPrompt({
                     : 'Decline'}
             </button>
           </div>
+
+          {waiting && (
+            <p role="status" className="mt-2 text-xs text-surface-600 dark:text-surface-400">
+              Waiting for the agent to finish this step. More requests may be added before this
+              can be answered.
+            </p>
+          )}
 
           {offer && !followup && (
             <p className="mt-2 text-xs text-surface-600 dark:text-surface-400">

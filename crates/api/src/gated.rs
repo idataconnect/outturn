@@ -496,6 +496,62 @@ pub async fn raise(
 }
 
 /// The policy in trial that would have approved this request, if one would.
+/// Whether an approval's turn is still running, so more of its gated calls
+/// may yet join it and it cannot be answered. False once the turn has parked,
+/// and for an item no turn raised.
+pub async fn gathering(
+    pool: &sqlx::PgPool,
+    item: &super::actions::ActionItem,
+) -> Result<bool, sqlx::Error> {
+    let Some(job) = item
+        .payload
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<Uuid>().ok())
+    else {
+        return Ok(false);
+    };
+    sqlx::query_scalar("select exists (select 1 from jobs where id = $1 and state = 'running')")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+}
+
+/// Marks the approvals in a page of the queue whose turn is still running, as
+/// `gathering` on the payload, so the inbox can say it is waiting rather than
+/// offer an answer the API would refuse.
+pub async fn mark_gathering(
+    pool: &sqlx::PgPool,
+    items: &mut [super::actions::ActionItem],
+) -> Result<(), sqlx::Error> {
+    let jobs: Vec<Uuid> = items
+        .iter()
+        .filter(|i| i.kind.starts_with("approval."))
+        .filter_map(|i| i.payload.get("job_id")?.as_str()?.parse().ok())
+        .collect();
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let running: Vec<Uuid> =
+        sqlx::query_scalar("select id from jobs where id = any($1) and state = 'running'")
+            .bind(&jobs)
+            .fetch_all(pool)
+            .await?;
+    for item in items.iter_mut() {
+        let job: Option<Uuid> = item
+            .payload
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok());
+        if job.is_some_and(|j| running.contains(&j))
+            && let Some(object) = item.payload.as_object_mut()
+        {
+            object.insert("gathering".into(), serde_json::json!(true));
+        }
+    }
+    Ok(())
+}
+
 /// A refused request, as `join` needs it.
 struct Joining<'a> {
     method: &'a str,
