@@ -4103,6 +4103,7 @@ fn the_charge(id: Uuid) -> outturn::egress::held::HeldCall {
         operation: None,
         tool_call_id: Some("c_charge".into()),
         approved_by: "Dana Reyes".into(),
+        item_id: None,
     }
 }
 
@@ -4152,6 +4153,68 @@ async fn an_approved_request_goes_before_the_guest_and_its_answer_replaces_the_r
     assert!(sent.contains("Approved by Dana Reyes and sent:"), "{sent}");
     assert!(sent.contains("ch_1"), "{sent}");
     assert!(!sent.contains("Do not retry"), "{sent}");
+}
+
+/// Requests approved together go in the order they were made, and once one
+/// does not go through the rest of that approval are not sent: they were asked
+/// for as one piece of work. Each is reported as not sent, so a person is asked
+/// about it again; a request under another approval is sent regardless.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_request_stops_the_rest_of_its_approval() {
+    use outturn::egress::held::{EARLIER_FAILED, Outcome};
+
+    let gateway = FakeGateway::start(Behavior::Reply("Two of them did not go.".into())).await;
+    gateway.answer_egress(500, "the sheet is locked");
+
+    let set = Some(Uuid::now_v7());
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let calls = vec![
+        outturn::egress::held::HeldCall {
+            item_id: set,
+            ..the_charge(first)
+        },
+        outturn::egress::held::HeldCall {
+            item_id: set,
+            tool_call_id: None,
+            ..the_charge(second)
+        },
+        outturn::egress::held::HeldCall {
+            item_id: Some(Uuid::now_v7()),
+            tool_call_id: None,
+            ..the_charge(other)
+        },
+    ];
+    let reported = Arc::default();
+    let mut options = options(&gateway, None);
+    options.egress = pay_rule();
+    options.held = Some(held_sends(calls, &reported));
+
+    runner()
+        .run(&component(), parked_on_a_charge(), String::new(), options)
+        .await
+        .expect("run");
+
+    // The first of the set and the request under the other approval went; the
+    // second of the set did not.
+    assert_eq!(gateway.fetched().len(), 2);
+    let reported = reported.lock().unwrap().clone();
+    let of = |id| {
+        reported
+            .iter()
+            .find(|(r, _)| *r == id)
+            .map(|(_, o)| o.clone())
+            .expect("reported")
+    };
+    assert!(matches!(of(first), Outcome::Answered { status: 500, .. }));
+    assert_eq!(
+        of(second),
+        Outcome::Refused {
+            message: EARLIER_FAILED.into()
+        }
+    );
+    assert!(matches!(of(other), Outcome::Answered { status: 500, .. }));
 }
 
 /// One that never left is said to have never left, and nothing pretends it

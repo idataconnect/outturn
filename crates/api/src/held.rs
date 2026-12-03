@@ -45,7 +45,10 @@ pub struct NewHeld {
 }
 
 /// Holds one.
-pub async fn hold(pool: &sqlx::PgPool, held: NewHeld) -> Result<Uuid, sqlx::Error> {
+pub async fn hold<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    held: NewHeld,
+) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
     // Refused rather than stored as null: a held request whose headers were
     // lost would later be sent without them, as if that were what was approved.
@@ -72,7 +75,7 @@ pub async fn hold(pool: &sqlx::PgPool, held: NewHeld) -> Result<Uuid, sqlx::Erro
     .bind(headers)
     .bind(&held.body)
     .bind(held.asker)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(id)
 }
@@ -232,6 +235,7 @@ impl Held {
             operation: self.operation.clone(),
             tool_call_id,
             approved_by: self.approved_by.clone(),
+            item_id: Some(self.item_id),
         }
     }
 }
@@ -260,18 +264,23 @@ pub async fn resend_now(
 ) -> Result<bool, sqlx::Error> {
     let protocol = |e: String| sqlx::Error::Protocol(e);
     let mut tx = state.pool.begin().await?;
-    let found: Option<(Uuid, Uuid, String, String, String, Uuid)> = sqlx::query_as(
+    // Every request the item holds that is waiting to go: a follow-up item
+    // holds one, but an approval set answered as a resend holds several.
+    let found: Vec<(Uuid, Uuid, String, String, String, Uuid)> = sqlx::query_as(
         "select h.id, h.session_id, h.requires, h.method, h.url, s.agent_id \
          from held_requests h join agent_sessions s on s.id = h.session_id \
-         where h.workspace_id = $1 and h.item_id = $2 and h.state = 'approved'",
+         where h.workspace_id = $1 and h.item_id = $2 and h.state = 'approved' \
+         order by h.id",
     )
     .bind(workspace_id)
     .bind(item_id)
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    let Some((held_id, session_id, requires, method, url, agent_id)) = found else {
+    let Some((held_id, session_id, requires, method, url, agent_id)) = found.first().cloned()
+    else {
         return Ok(false);
     };
+    let more = found.len() - 1;
     let who: Option<String> = sqlx::query_scalar("select display_name from users where id = $1")
         .bind(by)
         .fetch_optional(&mut *tx)
@@ -289,10 +298,17 @@ pub async fn resend_now(
     .await?
     .flatten();
 
-    let content = format!(
-        "{who} asked for the approved {requires} ({method} {url}) to be sent again. It was sent \
-         before this turn began; what came back is where it was refused."
-    );
+    let content = match more {
+        0 => format!(
+            "{who} asked for the approved {requires} ({method} {url}) to be sent again. It was \
+             sent before this turn began; what came back is where it was refused."
+        ),
+        n => format!(
+            "{who} asked for the approved {requires} ({method} {url}) and {n} more approved \
+             with it to be sent again. They were sent before this turn began, in the order they \
+             were made; what came back for each is where it was refused."
+        ),
+    };
     let metadata = serde_json::json!({
         RESEND_MARK: {
             "held_id": held_id,
@@ -721,14 +737,26 @@ async fn ask_again(state: &ApiState, held: &Held, unknown: bool, outcome: &Outco
             held.requires
         )
     };
+    // What this request was, from the item it was held under: the item's own
+    // fields where it was the first, and otherwise its entry in `also`.
+    let described = std::iter::once(&item_payload)
+        .chain(
+            item_payload
+                .get("also")
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten(),
+        )
+        .find(|d| d.get("shape").and_then(|s| s.as_str()) == Some(held.shape.as_str()))
+        .unwrap_or(&item_payload);
     let mut payload = serde_json::json!({
         "requires": held.requires,
         "reason": reason,
         "session_id": item_payload.get("session_id"),
-        "method": item_payload.get("method"),
-        "host": item_payload.get("host"),
-        "path": item_payload.get("path"),
-        "binds": item_payload.get("binds"),
+        "method": held.method,
+        "host": described.get("host"),
+        "path": described.get("path"),
+        "binds": described.get("binds"),
         "held_id": held.id.to_string(),
         "follows": held.item_id.to_string(),
         "followup": if unknown { "unknown" } else { "unsent" },

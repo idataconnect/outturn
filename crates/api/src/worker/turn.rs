@@ -314,8 +314,17 @@ impl Worker {
             .approval_on_session(payload.workspace_id, payload.session_id)
             .await
             .ok()
-            .flatten()
-            .map(|item| crate::gated::answerable(&item));
+            .flatten();
+        // The turn has stopped, so no more of its calls can join the approval
+        // and it can be answered. An inbox that showed it as still gathering
+        // is told to read it again. Best effort: missed, the inbox shows it as
+        // answerable on its next read.
+        if let Some(item) = &pending
+            && let Err(e) = self.actions.announce_item(item.workspace_id, item.id).await
+        {
+            tracing::warn!(item_id = %item.id, error = %e, "an approval that became answerable was not announced");
+        }
+        let pending = pending.map(|item| crate::gated::answerable(&item));
         // Or the sleep, which a person can end from the same place.
         let asleep = crate::wake::asleep(&self.pool, payload.workspace_id, payload.session_id)
             .await

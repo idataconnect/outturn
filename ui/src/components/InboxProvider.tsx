@@ -7,6 +7,9 @@ import { InboxContext } from '../lib/inbox'
 /** The least time between two reads, however quickly the first came back. */
 const MIN_INTERVAL_MS = 1_000
 
+/** How soon an inbox holding a gathering approval reads again. */
+const GATHERING_RECHECK_MS = 2_000
+
 /**
  * Follows the reader's queue for as long as they are signed in.
  *
@@ -29,6 +32,8 @@ export default function InboxProvider({ children }: { children: ReactNode }) {
   /** Set by `refresh`, so a read wanted at once is not parked instead -- the
    *  abort alone misses when nothing is in flight to cut short. */
   const wanted = useRef(false)
+  /** Whether the last read held an approval whose turn is still running. */
+  const gathering = useRef(false)
 
   useEffect(() => {
     let stopped = false
@@ -47,11 +52,21 @@ export default function InboxProvider({ children }: { children: ReactNode }) {
       setItems(page.items ?? [])
       setCount(counted)
       setLoaded(true)
+      gathering.current = (page.items ?? []).some((i) => i.payload.gathering === true)
     }
 
     void (async () => {
       while (!stopped) {
         const started = Date.now()
+        // While an approval is still gathering its turn's requests, read
+        // again shortly rather than park: the announcement that it became
+        // answerable can land between two long polls, and missed it waited
+        // out the whole poll with its buttons disabled.
+        if (gathering.current && !wanted.current) {
+          await new Promise((r) => setTimeout(r, GATHERING_RECHECK_MS))
+          if (stopped) return
+          wanted.current = true
+        }
         const now = wanted.current
         wanted.current = false
         try {

@@ -4,6 +4,7 @@ import { useDictation } from './dictation'
 import { triggerOf } from './triggers'
 import { mintedAt } from './elapsed'
 import type { FieldMoney, Risk } from './money'
+import type { AlsoRequest } from './actions'
 import {
   useExternalStoreRuntime,
   type AppendMessage,
@@ -82,6 +83,12 @@ export type PendingApproval = {
    *  event carries them. */
   risk?: Risk | null
   money?: FieldMoney | null
+  /** The first request's address, listed beside the rest of a set. */
+  method?: string | null
+  host?: string | null
+  path?: string | null
+  /** The other requests the same turn made, answered together with this one. */
+  also?: AlsoRequest[] | null
 }
 
 export type Annotated = Message & {
@@ -192,6 +199,38 @@ export function replyIsRunning(messages: Message[], replyId: string): Message[] 
     return messages
   }
   return messages.map((m) => (m.id === reply.replies_to ? { ...m, job_state: 'running' } : m))
+}
+
+/**
+ * Each held call with what was decided about it: the first approval recorded
+ * after the message that made it. One approval answers every call its turn
+ * held (docs/approvals.md, "Approval sets"), so every held call before an
+ * approval record and after the previous one takes that record's answer.
+ * Calls with no record after them are still waiting. Returns the messages
+ * unchanged where nothing was held.
+ */
+export function withAnswers(messages: Message[]): Message[] {
+  let answer: { approved: boolean; by?: string | null } | null = null
+  const out = [...messages]
+  for (let i = out.length - 1; i >= 0; i--) {
+    const m = out[i]
+    const record = m.metadata.approval
+    if (record) {
+      answer = { approved: record.approved, by: record.answered_by_name ?? null }
+      continue
+    }
+    const calls = m.metadata.tool_calls
+    if (!answer || !calls?.some((c) => c.gated)) continue
+    const decided = answer
+    out[i] = {
+      ...m,
+      metadata: {
+        ...m.metadata,
+        tool_calls: calls.map((c) => (c.gated ? { ...c, answer: decided } : c)),
+      },
+    }
+  }
+  return out
 }
 
 export function annotate(
@@ -456,6 +495,7 @@ export function parts(message: Annotated): ThreadMessageLike['content'] {
       details: call.details ?? '',
       isError: call.is_error ?? false,
       gated: call.gated ?? false,
+      answer: call.answer ?? null,
       // Announced but not yet answered, on a turn still running. A call
       // with no result on a finished turn is not pending; it is a turn that
       // ended before the tool did, and spinning for ever would say otherwise.
@@ -1515,7 +1555,7 @@ export function useChatRuntime(
 
   const shown = useMemo(() => [...older, ...messages], [older, messages])
   const annotated = useMemo(
-    () => splitAtSteers(annotate(shown, retrying, failures)),
+    () => splitAtSteers(annotate(withAnswers(shown), retrying, failures)),
     [shown, retrying, failures],
   )
 
