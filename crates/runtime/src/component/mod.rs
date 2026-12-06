@@ -172,10 +172,25 @@ pub trait InvocationRecord: Send + Sync {
 }
 
 pub type GatedSink = Arc<
-    dyn Fn(GatedRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    dyn Fn(GatedRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Relayed> + Send>>
         + Send
         + Sync,
 >;
+
+/// What the API made of a refused request the runtime relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relayed {
+    /// Nobody was asked: it was not gated after all, or the API could not be
+    /// reached. The guest is told the refusal and nothing more.
+    NotAsked,
+    /// Held under an approval, to be sent once somebody answers it. The turn
+    /// parks.
+    Held,
+    /// Another approval is open in the conversation that this request could
+    /// not join, so nothing holds it. The turn parks on that approval, and the
+    /// guest is told to make this call again once it is answered.
+    NotHeld,
+}
 
 /// A request to be woken later, as the guest made it.
 ///

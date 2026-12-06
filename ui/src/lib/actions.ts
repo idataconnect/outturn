@@ -1,4 +1,5 @@
 import { api } from './api'
+import type { FieldMoney } from './money'
 
 /**
  * Something waiting for a person to do something about it.
@@ -65,6 +66,19 @@ export function countActionItems() {
  * two are told apart wherever an approval is answered. See `docs/approvals.md`.
  */
 export type FollowUp = 'unsent' | 'unknown'
+
+/** One field an approval binds, and the value the request gave it. */
+export type Bound = { field: string; value: unknown }
+
+/** Another request held under the same approval, as the API describes it in
+ *  the item's `also`: every gated call a turn makes is answered together. */
+export type AlsoRequest = {
+  method?: string | null
+  host?: string | null
+  path?: string | null
+  binds?: Bound[] | null
+  money?: FieldMoney | null
+}
 
 export function followUpOf(item: ActionItem): FollowUp | null {
   const f = item.payload.followup

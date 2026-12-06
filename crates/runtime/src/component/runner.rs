@@ -311,25 +311,53 @@ impl AgentRunner {
         // refusal it was the call for, where the API found one.
         let mut conversation = conversation;
         if let Some(held) = options.held {
+            // Approvals one of whose requests did not go through. Requests
+            // approved together were asked for as one piece of work, in the
+            // order they are handed over here, so the ones after a failure are
+            // not sent: what they do may depend on it. Each is reported as not
+            // sent, which puts it in front of a person again.
+            let mut stopped: std::collections::HashSet<uuid::Uuid> = Default::default();
+            // Approvals one of whose requests could not be marked as going.
+            // That one stays waiting for a later turn, and so do the rest of
+            // its approval, unreported, so they still go in order.
+            let mut deferred: std::collections::HashSet<uuid::Uuid> = Default::default();
             for call in &held.calls {
-                // Marked as going first, so a pod lost before it reports
-                // leaves the request sent rather than still to send: the
-                // turn's retry must not send it again. Not marked, not sent --
-                // it stays waiting, and a later turn tries.
-                if let Some(begin) = &held.begin
-                    && !begin(call.id).await
-                {
-                    tracing::warn!(
-                        session_id = %store.data().session_id,
-                        held_id = %call.id,
-                        "a request somebody approved could not be marked as going, so it was not sent"
-                    );
+                if call.item_id.is_some_and(|item| deferred.contains(&item)) {
                     continue;
                 }
-                let outcome = store
-                    .data_mut()
-                    .send_held(call, held.token.clone(), held.gates.clone())
-                    .await;
+                let outcome = if call.item_id.is_some_and(|item| stopped.contains(&item)) {
+                    outturn_core::egress::held::Outcome::Refused {
+                        message: outturn_core::egress::held::EARLIER_FAILED.to_string(),
+                    }
+                } else {
+                    // Marked as going first, so a pod lost before it reports
+                    // leaves the request sent rather than still to send: the
+                    // turn's retry must not send it again. Not marked, not
+                    // sent -- it stays waiting, and a later turn tries. The
+                    // rest of its approval wait with it.
+                    if let Some(begin) = &held.begin
+                        && !begin(call.id).await
+                    {
+                        tracing::warn!(
+                            session_id = %store.data().session_id,
+                            held_id = %call.id,
+                            "a request somebody approved could not be marked as going, so it was not sent"
+                        );
+                        if let Some(item) = call.item_id {
+                            deferred.insert(item);
+                        }
+                        continue;
+                    }
+                    store
+                        .data_mut()
+                        .send_held(call, held.token.clone(), held.gates.clone())
+                        .await
+                };
+                if !outturn_core::egress::held::succeeded(&outcome)
+                    && let Some(item) = call.item_id
+                {
+                    stopped.insert(item);
+                }
                 let told = match &held.report {
                     Some(report) => report(call.id, outcome.clone()).await,
                     None => None,

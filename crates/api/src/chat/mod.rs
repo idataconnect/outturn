@@ -206,6 +206,9 @@ pub struct ApprovalAnswer<'a> {
     pub answered_by_name: Option<&'a str>,
     /// What they wanted recorded, where they said anything.
     pub note: Option<&'a str>,
+    /// How many requests the answer covered: more than one for an approval
+    /// set, so the record says it answered all of them.
+    pub requests: usize,
 }
 
 /// The metadata key marking a message as the record of an approval.

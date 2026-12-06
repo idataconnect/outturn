@@ -117,13 +117,16 @@ export default function ActionQueue({
  *
  * Follow-ups are left out. A yes to one sends a held request again, and for one
  * whose outcome is not known that may be a second charge: each is decided on
- * its own, by somebody who has checked.
+ * its own, by somebody who has checked. So is an approval whose turn is still
+ * running, which the API will not take an answer for until it has stopped.
  */
 function approvalGroups(items: ActionItem[], failures: Record<string, string>): ActionItem[][] {
   const groups = new Map<string, ActionItem[]>()
   for (const item of items) {
     if (!item.kind.startsWith('approval.') || item.state !== 'pending') continue
     if (followUpOf(item)) continue
+    // Still gathering the rest of its turn's requests: not answerable yet.
+    if (item.payload.gathering === true) continue
     const key = `${item.kind}/${item.workspace_id}`
     groups.set(key, [...(groups.get(key) ?? []), item])
   }
