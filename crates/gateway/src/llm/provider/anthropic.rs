@@ -120,7 +120,7 @@ impl LlmProvider for AnthropicProvider {
         let events = super::sse_payloads(bytes);
         Ok(Box::pin(events.filter_map(move |event| {
             let chunk = match event {
-                Ok(value) => state.event(&value).map(Ok),
+                Ok(value) => state.read(&value),
                 Err(e) => Some(Err(e)),
             };
             std::future::ready(chunk)

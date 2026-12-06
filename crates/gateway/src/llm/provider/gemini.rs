@@ -82,7 +82,6 @@ impl LlmProvider for GeminiProvider {
             response.json().await.map_err(|e| ProviderError::lost(&e))?;
 
         translate::gemini_to_openai(&value)
-            .map_err(|e| ProviderError::transport(format!("the answer could not be read: {e}")))
     }
 
     async fn chat_completion_stream(
@@ -118,7 +117,7 @@ impl LlmProvider for GeminiProvider {
         Ok(Box::pin(super::sse_payloads(bytes).filter_map(
             move |event| {
                 let chunk = match event {
-                    Ok(value) => state.event(&value).map(Ok),
+                    Ok(value) => state.read(&value),
                     Err(e) => Some(Err(e)),
                 };
                 std::future::ready(chunk)

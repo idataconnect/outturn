@@ -372,6 +372,16 @@ What the gateway does per call, replacing what it does now:
 - **Fall over** per call, never mid-stream, on the failures the link owns: a
   connection or timeout, a 5xx, a rate limit, a refused model. A request the
   provider refused for being malformed is refused everywhere and ends the walk.
+  A failure the provider reports inside a stream it began with a 200 -- an
+  `error` event, an error object in place of a chunk, a finish reason that
+  marks the reply unusable -- counts as the call's own when it comes before
+  anything a caller is shown: the gateway holds the opening chunks until one
+  says something, so the walk can still move on. After that, it cuts the
+  stream. A reply the provider marked unusable (Gemini's
+  `MALFORMED_FUNCTION_CALL` and its kind, or the same passed on by a relay as
+  `native_finish_reason`) is a malformed reply, as a local server's unparseable
+  tool call is. A prompt the provider refused to read, such as Gemini's
+  `promptFeedback.blockReason`, is a refusal, shown and not retried.
 - **Record** the served model, the account, the chain position and whether the
   model changed, on the ledger and the reply.
 

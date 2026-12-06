@@ -187,6 +187,17 @@ the edit is invalid. So:
    adaptive request asks for `block_binding.prefix_mismatch_behavior:
    "drop_block"` under the `thinking-binding-controls-2026-08-01` beta: a
    stale block costs its own reasoning and nothing more.
+
+   On the OpenAI protocol, a relay serving Claude or Gemini 3 streams the
+   signed reasoning as `reasoning_details` entries, in pieces, beside the
+   plain `reasoning` it shows. The gateway merges the pieces by `index` and
+   hands each entry on as a `thinking_block` before the chunk that ends the
+   reply, tagged with the endpoint and model that wrote it, so the runtime
+   keeps it the same way. On a later round the gateway puts the entries back
+   on the assistant message as `reasoning_details`, without the tag, only
+   when the round goes to that same endpoint and model; the Anthropic
+   translation sends only Anthropic's own block types, so an entry never
+   reaches Claude directly.
 5. **Decided against:** system messages mid-conversation, and changing effort
    by message. Both are features of some models, solving problems outturn does
    not have; see *The front of the request does not change* above.
