@@ -33,6 +33,37 @@ fn data_url(url: &str) -> Option<(&str, &str)> {
 }
 
 /// Convert OpenAI-format request to Anthropic Messages API format.
+/// The longest tool-call id Anthropic and Bedrock accept.
+const ANTHROPIC_TOOL_ID_MAX: usize = 64;
+
+/// A tool-call id as Anthropic and Bedrock accept it: letters, digits, `_`
+/// and `-`, at most 64 characters.
+///
+/// A conversation can move to Claude from a model that named its calls
+/// otherwise -- `functions.Bash:0` is one -- and an id Anthropic refuses
+/// fails every later round of that conversation, not one call. An id already
+/// acceptable is returned unchanged. Any other has each refused character
+/// replaced by `_`, is cut short enough to fit, and ends with `_` and eight
+/// hex characters of a SHA-256 of the original id, so two ids that differ
+/// only in what was replaced or cut do not become the same id. The mapping
+/// depends on the id alone, so a call and its result always map to the same
+/// id.
+fn anthropic_tool_id(id: &str) -> std::borrow::Cow<'_, str> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !id.is_empty() && id.len() <= ANTHROPIC_TOOL_ID_MAX && id.chars().all(allowed) {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    use sha2::Digest as _;
+    let digest = hex::encode(&sha2::Sha256::digest(id.as_bytes())[..4]);
+    let kept: String = id
+        .chars()
+        .map(|c| if allowed(c) { c } else { '_' })
+        .take(ANTHROPIC_TOOL_ID_MAX - digest.len() - 1)
+        .collect();
+    std::borrow::Cow::Owned(format!("{kept}_{digest}"))
+}
+
+/// Convert OpenAI-format request to Anthropic Messages API format.
 pub fn openai_to_anthropic(
     req: &ChatCompletionRequest,
 ) -> Result<serde_json::Value, TranslateError> {
@@ -112,7 +143,7 @@ pub fn openai_to_anthropic(
                         };
                         blocks.push(serde_json::json!({
                             "type": "tool_use",
-                            "id": tc.id,
+                            "id": anthropic_tool_id(&tc.id),
                             "name": tc.function.name,
                             "input": input,
                         }));
@@ -139,7 +170,7 @@ pub fn openai_to_anthropic(
                     "role": "user",
                     "content": [{
                         "type": "tool_result",
-                        "tool_use_id": tool_call_id,
+                        "tool_use_id": anthropic_tool_id(tool_call_id),
                         "content": text,
                     }]
                 }));
@@ -572,6 +603,52 @@ mod cache_tests {
 
     /// A call with no arguments arrives as an empty string, and is replayed as
     /// an empty object: Anthropic refuses null, and refused it every round.
+    #[test]
+    fn a_tool_id_anthropic_refuses_is_mapped_the_same_for_the_call_and_its_result() {
+        let body = translated(serde_json::json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "functions.Bash:0", "type": "function",
+                 "function": {"name": "Bash", "arguments": "{}"}},
+                {"id": "toolu_01Abc-d_9", "type": "function",
+                 "function": {"name": "Bash", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "ok"},
+            {"role": "tool", "tool_call_id": "toolu_01Abc-d_9", "content": "ok"}
+        ]));
+        let call = body["messages"][1]["content"][0]["id"].as_str().unwrap();
+        let result = body["messages"][2]["content"][0]["tool_use_id"]
+            .as_str()
+            .unwrap();
+        assert_eq!(call, result);
+        assert!(call.starts_with("functions_Bash_0_"), "{call}");
+        assert!(
+            call.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
+        // An id already acceptable goes as it came.
+        assert_eq!(body["messages"][1]["content"][1]["id"], "toolu_01Abc-d_9");
+        assert_eq!(
+            body["messages"][3]["content"][0]["tool_use_id"],
+            "toolu_01Abc-d_9"
+        );
+    }
+
+    #[test]
+    fn mapped_tool_ids_fit_and_do_not_collide() {
+        // Differ only in the character that is replaced.
+        assert_ne!(anthropic_tool_id("a.b"), anthropic_tool_id("a:b"));
+        // An over-long id is cut to fit, and two that differ only past the
+        // cut stay apart.
+        let long_a = format!("{}a", "x".repeat(80));
+        let long_b = format!("{}b", "x".repeat(80));
+        assert_eq!(anthropic_tool_id(&long_a).len(), ANTHROPIC_TOOL_ID_MAX);
+        assert_ne!(anthropic_tool_id(&long_a), anthropic_tool_id(&long_b));
+        // An empty id becomes one that is accepted.
+        assert!(!anthropic_tool_id("").is_empty());
+        assert_eq!(anthropic_tool_id("call_1"), "call_1");
+    }
+
     #[test]
     fn a_call_without_arguments_is_replayed_as_an_empty_object() {
         let body = translated(serde_json::json!([
