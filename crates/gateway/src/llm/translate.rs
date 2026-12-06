@@ -1,3 +1,4 @@
+use super::provider::ProviderError;
 use super::types::*;
 use outturn_core::facts::ModelFacts;
 
@@ -63,7 +64,6 @@ fn anthropic_tool_id(id: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(format!("{kept}_{digest}"))
 }
 
-/// Convert OpenAI-format request to Anthropic Messages API format.
 pub fn openai_to_anthropic(
     req: &ChatCompletionRequest,
 ) -> Result<serde_json::Value, TranslateError> {
@@ -124,7 +124,19 @@ pub fn openai_to_anthropic(
                     // then spoke, then called. Only a reply that called a tool
                     // carries them: the runtime keeps them for the rounds of
                     // one turn, and nothing yet keeps them past it.
-                    let mut blocks: Vec<serde_json::Value> = msg.thinking_blocks.clone();
+                    //
+                    // Only Anthropic's own block types: a reply served on the
+                    // OpenAI protocol keeps its `reasoning_details` entries in
+                    // the same place, and Anthropic refuses a block type it
+                    // does not know.
+                    let mut blocks: Vec<serde_json::Value> = msg
+                        .thinking_blocks
+                        .iter()
+                        .filter(|b| {
+                            matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                        })
+                        .cloned()
+                        .collect();
                     if let MessageContent::Text(t) = &msg.content
                         && !t.is_empty()
                     {
@@ -525,6 +537,20 @@ mod cache_tests {
 
     /// Signed thinking goes back first in the reply that called the tool,
     /// as it came, and is never sent on to an OpenAI-compatible endpoint.
+    #[test]
+    fn reasoning_details_from_another_protocol_are_not_sent_to_anthropic() {
+        let body = translated(serde_json::json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1",
+                "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+             "thinking_blocks": [{"type": "reasoning.encrypted", "data": "opaque"}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ]));
+        let content = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "tool_use");
+    }
+
     #[test]
     fn thinking_goes_back_before_the_call_it_led_to() {
         let thinking = serde_json::json!({"type": "thinking", "thinking": "t", "signature": "s"});
@@ -1084,6 +1110,29 @@ impl AnthropicStream {
         &self.usage
     }
 
+    /// Feeds one event in, and gets back the chunk it becomes, or the
+    /// failure the provider reported in it.
+    ///
+    /// Anthropic reports a failure that happens after the stream began as an
+    /// `error` event, with the same error object a failed response carries.
+    /// It becomes an error here rather than nothing: dropped, the stream
+    /// ended with no finish reason, the turn was recorded as partial, and the
+    /// provider's explanation was lost.
+    pub fn read(
+        &mut self,
+        event: &serde_json::Value,
+    ) -> Option<Result<StreamChunk, ProviderError>> {
+        if event["type"] == "error" {
+            let error = &event["error"];
+            tracing::warn!(error = %error, "the provider failed partway through a stream");
+            return Some(Err(ProviderError::reported(
+                anthropic_error_status(error["type"].as_str().unwrap_or_default()),
+                error,
+            )));
+        }
+        self.event(event).map(Ok)
+    }
+
     /// Feeds one event in, and gets back the chunk it becomes, if any.
     ///
     /// Many events translate to nothing: `ping`, `content_block_stop`, the
@@ -1311,6 +1360,26 @@ impl AnthropicStream {
             usage: self.usage.known().then(|| self.usage.to_usage()),
             service_tier: None,
         }
+    }
+}
+
+/// The HTTP status Anthropic answers with for each of its error types, so a
+/// failure reported inside a stream is classified the way the same failure
+/// answered as a response would be: overloaded and api errors as a 5xx the
+/// router moves past, a rate limit as `RateLimited`, the rest as the client
+/// errors they are. An unknown type is taken as a server failure.
+fn anthropic_error_status(kind: &str) -> u16 {
+    match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => 500,
     }
 }
 
@@ -1780,6 +1849,45 @@ mod stream_tests {
 
     /// Events that carry nothing the OpenAI shape can hold produce nothing.
     #[test]
+    fn an_error_event_is_a_provider_error_with_its_message() {
+        let mut s = AnthropicStream::new();
+        assert!(matches!(s.read(&start(10, 1)), Some(Ok(_))));
+        let got = s.read(&event(serde_json::json!({
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "Overloaded"},
+        })));
+        let Some(Err(e)) = got else {
+            panic!("expected an error, got {got:?}");
+        };
+        assert_eq!(e.to_string(), "the model provider failed: Overloaded");
+        // Moved past to the next route, like an overloaded response.
+        assert!(!e.is_client_error());
+        assert!(!e.may_have_been_taken());
+
+        let got = s.read(&event(serde_json::json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": "Internal server error"},
+        })));
+        assert!(matches!(
+            got,
+            Some(Err(ProviderError::Upstream {
+                status: Some(500),
+                ..
+            }))
+        ));
+        let got = s.read(&event(serde_json::json!({
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "slow down"},
+        })));
+        assert!(matches!(got, Some(Err(ProviderError::RateLimited))));
+        let got = s.read(&event(serde_json::json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "bad"},
+        })));
+        assert!(got.is_some_and(|r| r.is_err_and(|e| e.is_client_error())));
+    }
+
+    #[test]
     fn events_with_nothing_to_say_produce_no_chunk() {
         let mut s = AnthropicStream::new();
         s.event(&start(10, 1));
@@ -2229,28 +2337,92 @@ pub fn gemini_usage(usage: &serde_json::Value) -> Option<Usage> {
     })
 }
 
-/// Gemini's finish reasons, in the OpenAI protocol's vocabulary.
-pub fn gemini_finish_reason(reason: &str, called_a_tool: bool) -> String {
-    match reason {
+/// Gemini's finish reasons, in the OpenAI protocol's vocabulary, or the error
+/// a reply that ended that way is.
+///
+/// `said_anything` is whether the reply carried any text or call.
+pub fn gemini_finish_reason(
+    reason: &str,
+    called_a_tool: bool,
+    said_anything: bool,
+) -> Result<String, ProviderError> {
+    let finish = match reason {
         // Gemini says STOP for a function call as much as for prose; the
         // distinction the other protocols draw has to be recovered from what
         // the reply actually contained.
-        "STOP" if called_a_tool => "tool_calls".to_string(),
-        "STOP" => "stop".to_string(),
-        "MAX_TOKENS" => "length".to_string(),
-        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" => {
-            "content_filter".to_string()
-        }
-        _ => "stop".to_string(),
-    }
+        "STOP" if called_a_tool => "tool_calls",
+        "STOP" => "stop",
+        "MAX_TOKENS" => "length",
+        // Each of these is a filter stopping the reply, on the text, on an
+        // image, or on the operator's own screening.
+        "SAFETY"
+        | "RECITATION"
+        | "PROHIBITED_CONTENT"
+        | "BLOCKLIST"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION"
+        | "MODEL_ARMOR" => "content_filter",
+        // These go to the malformed-reply handling, so the router tries the
+        // next route and the runtime does not read an empty reply as a
+        // finished one.
+        _ if is_malformed_finish(reason) => return Err(ProviderError::malformed_reply(reason)),
+        // Any other reason -- OTHER, LANGUAGE, an unspecified one, or one
+        // added after this was written. A reply that carried text or a call
+        // is kept and read as finished, so a new reason does not fail a turn
+        // that produced an answer. An empty one is treated as malformed
+        // rather than as a clean stop: a clean stop with nothing in it would
+        // end the turn with an empty reply and no retry.
+        _ if called_a_tool => "tool_calls",
+        _ if said_anything => "stop",
+        _ => return Err(ProviderError::malformed_reply(reason)),
+    };
+    Ok(finish.to_string())
+}
+
+/// Whether a Gemini finish reason says the model wrote something its provider
+/// could not use: a call that would not parse, a call to a tool it was not
+/// offered, too many calls, or a reply missing the signature it needed.
+///
+/// Shared with the OpenAI protocol, where a relay passes Gemini's reason on
+/// as `native_finish_reason`.
+pub fn is_malformed_finish(reason: &str) -> bool {
+    matches!(
+        reason,
+        "MALFORMED_FUNCTION_CALL"
+            | "MALFORMED_RESPONSE"
+            | "MISSING_THOUGHT_SIGNATURE"
+            | "UNEXPECTED_TOOL_CALL"
+            | "TOO_MANY_TOOL_CALLS"
+    )
 }
 
 /// A candidate's finish reason, if it has one yet, read the same for a whole
 /// response and for the chunk that ends a stream.
-fn gemini_finish(candidate: &serde_json::Value, called_a_tool: bool) -> Option<String> {
+fn gemini_finish(
+    candidate: &serde_json::Value,
+    called_a_tool: bool,
+    said_anything: bool,
+) -> Option<Result<String, ProviderError>> {
     candidate["finishReason"]
         .as_str()
-        .map(|r| gemini_finish_reason(r, called_a_tool))
+        .map(|r| gemini_finish_reason(r, called_a_tool, said_anything))
+}
+
+/// What a person is told when Gemini refused a prompt outright, from the
+/// response's `promptFeedback`, or `None` when it did not.
+///
+/// A blocked prompt comes back with no candidates at all, only the block
+/// reason, so nothing in the candidate-reading code ever sees it.
+fn gemini_prompt_block(response: &serde_json::Value) -> Option<(String, String)> {
+    let reason = response["promptFeedback"]["blockReason"].as_str()?;
+    tracing::warn!(reason, "the provider declined to read the prompt");
+    let said = match response["promptFeedback"]["blockReasonMessage"].as_str() {
+        Some(said) if !said.trim().is_empty() => said.trim().to_string(),
+        _ => format!("The model's provider declined to answer this request ({reason})."),
+    };
+    Some((said, reason.to_lowercase()))
 }
 
 /// The function call a part carries, if any, as the `slot`th of the reply.
@@ -2299,6 +2471,12 @@ pub struct GeminiStream {
     /// Whether any function call has been forwarded, which decides what a
     /// finish reason of STOP means.
     called_a_tool: bool,
+    /// Whether any text or call has been forwarded, which decides what an
+    /// unrecognized finish reason means.
+    said_anything: bool,
+    /// The error a finish reason turned out to be, handed out by
+    /// [`GeminiStream::read`] after the chunk that carried it.
+    failure: Option<ProviderError>,
     /// A signature that arrived on a text part rather than on a call.
     ///
     /// For prose, Gemini signs the block at its end, on a part carrying no
@@ -2337,6 +2515,22 @@ impl GeminiStream {
         self.text_signature.as_deref()
     }
 
+    /// Feeds one event in, and gets back the chunk it becomes, or the error a
+    /// reply that ended this way is.
+    pub fn read(
+        &mut self,
+        event: &serde_json::Value,
+    ) -> Option<Result<StreamChunk, ProviderError>> {
+        let chunk = self.event(event);
+        match self.failure.take() {
+            Some(failure) => Some(Err(failure)),
+            None => chunk.map(Ok),
+        }
+    }
+
+    /// Feeds one event in, and gets back the chunk it becomes, if any. A
+    /// finish reason that is a failure produces no chunk and is kept for
+    /// [`GeminiStream::read`] to hand out.
     pub fn event(&mut self, event: &serde_json::Value) -> Option<StreamChunk> {
         // Taken before anything else: a chunk carrying only usage is still
         // worth reading, and on this protocol most of them carry it.
@@ -2345,6 +2539,32 @@ impl GeminiStream {
         }
         if let Some(tier) = event["usageMetadata"]["serviceTier"].as_str() {
             self.service_tier = Some(tier.to_string());
+        }
+
+        // A prompt refused before any candidate was written. Ends the stream
+        // as a refusal, the way a candidate stopped by a filter does.
+        if event["candidates"]
+            .as_array()
+            .is_none_or(|candidates| candidates.is_empty())
+            && let Some((refusal, category)) = gemini_prompt_block(event)
+        {
+            return Some(StreamChunk {
+                id: self.id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created: 0,
+                model: self.model.clone(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta {
+                        refusal: Some(refusal),
+                        refusal_category: Some(category),
+                        ..Delta::default()
+                    },
+                    finish_reason: Some("content_filter".to_string()),
+                }],
+                usage: self.usage.clone(),
+                service_tier: self.service_tier.clone(),
+            });
         }
 
         let candidate = &event["candidates"][0];
@@ -2387,7 +2607,21 @@ impl GeminiStream {
             }
         }
 
-        let finish = gemini_finish(candidate, self.called_a_tool);
+        if content.as_deref().is_some_and(|c| !c.is_empty()) || !tool_calls.is_empty() {
+            self.said_anything = true;
+        }
+        let finish = match gemini_finish(candidate, self.called_a_tool, self.said_anything) {
+            Some(Err(failure)) => {
+                tracing::warn!(
+                    reason = candidate["finishReason"].as_str().unwrap_or_default(),
+                    "the provider marked its reply as unusable"
+                );
+                self.failure = Some(failure);
+                return None;
+            }
+            Some(Ok(finish)) => Some(finish),
+            None => None,
+        };
         // Said, not left as a stream that merely ended: the provider's own
         // message where it gave one, else which filter it was.
         let refusal = (finish.as_deref() == Some("content_filter")).then(|| {
@@ -2436,9 +2670,10 @@ impl GeminiStream {
 }
 
 /// Convert a whole Gemini response into the canonical shape.
-pub fn gemini_to_openai(
-    resp: &serde_json::Value,
-) -> Result<ChatCompletionResponse, TranslateError> {
+///
+/// A reply whose finish reason marks it unusable is that error, as it is in
+/// the stream.
+pub fn gemini_to_openai(resp: &serde_json::Value) -> Result<ChatCompletionResponse, ProviderError> {
     let candidate = &resp["candidates"][0];
 
     let mut parts: Vec<Part> = Vec::new();
@@ -2460,7 +2695,16 @@ pub fn gemini_to_openai(
         }
     }
 
-    let finish_reason = gemini_finish(candidate, !tool_calls.is_empty());
+    let said_anything = parts.iter().any(|p| match p {
+        Part::Text { text } => !text.is_empty(),
+        Part::ToolCall { .. } => true,
+    });
+    // A prompt refused outright has no candidate to read a reason from. This
+    // shape has no field for the refusal's text, so the finish says it.
+    let finish_reason = match gemini_finish(candidate, !tool_calls.is_empty(), said_anything) {
+        Some(finish) => Some(finish?),
+        None => gemini_prompt_block(resp).map(|_| "content_filter".to_string()),
+    };
 
     // Joined as the stream joins them, with nothing between: several text
     // parts are one reply arriving in pieces, and this path once put a line
@@ -2572,11 +2816,94 @@ mod gemini_tests {
     /// reply contained is the only way to tell the two apart.
     #[test]
     fn a_function_call_finishing_is_not_an_ordinary_stop() {
-        assert_eq!(gemini_finish_reason("STOP", false), "stop");
-        assert_eq!(gemini_finish_reason("STOP", true), "tool_calls");
-        assert_eq!(gemini_finish_reason("MAX_TOKENS", false), "length");
-        assert_eq!(gemini_finish_reason("SAFETY", false), "content_filter");
-        assert_eq!(gemini_finish_reason("SOMETHING_NEW", false), "stop");
+        let finish = |reason, called, said| gemini_finish_reason(reason, called, said).unwrap();
+        assert_eq!(finish("STOP", false, true), "stop");
+        assert_eq!(finish("STOP", true, true), "tool_calls");
+        assert_eq!(finish("MAX_TOKENS", false, true), "length");
+        assert_eq!(finish("SAFETY", false, false), "content_filter");
+        assert_eq!(finish("MODEL_ARMOR", false, false), "content_filter");
+        assert_eq!(finish("SPII", false, true), "content_filter");
+        assert_eq!(finish("IMAGE_SAFETY", false, false), "content_filter");
+        assert_eq!(finish("SOMETHING_NEW", false, true), "stop");
+        assert_eq!(finish("SOMETHING_NEW", true, true), "tool_calls");
+    }
+
+    /// A reply Gemini itself marked as unusable is a malformed reply, so the
+    /// router tries the next route, and is never a clean stop.
+    #[test]
+    fn a_reply_marked_unusable_is_a_malformed_reply() {
+        for reason in [
+            "MALFORMED_FUNCTION_CALL",
+            "MALFORMED_RESPONSE",
+            "MISSING_THOUGHT_SIGNATURE",
+            "UNEXPECTED_TOOL_CALL",
+            "TOO_MANY_TOOL_CALLS",
+        ] {
+            let e = gemini_finish_reason(reason, false, false).unwrap_err();
+            assert!(e.is_malformed_reply(), "{reason}");
+            assert!(e.to_string().contains(reason), "{e}");
+        }
+        // A reason nobody knows, on a reply with nothing in it, is not a
+        // clean stop either.
+        assert!(
+            gemini_finish_reason("SOMETHING_NEW", false, false)
+                .unwrap_err()
+                .is_malformed_reply()
+        );
+    }
+
+    #[test]
+    fn a_malformed_call_ends_the_stream_as_an_error() {
+        let mut s = GeminiStream::new("gemini-test".into());
+        let got = s.read(&serde_json::json!({
+            "candidates": [{"content": {"parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}],
+        }));
+        match got {
+            Some(Err(e)) => assert!(e.is_malformed_reply()),
+            other => panic!("expected a malformed reply, got {other:?}"),
+        }
+        // The whole response says the same.
+        let whole = gemini_to_openai(&serde_json::json!({
+            "candidates": [{"content": {"parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}],
+        }));
+        assert!(whole.unwrap_err().is_malformed_reply());
+    }
+
+    /// A blocked prompt has no candidates, only the reason, and is ended as
+    /// a refusal rather than as a stream that produced nothing.
+    #[test]
+    fn a_blocked_prompt_is_a_refusal() {
+        let mut s = GeminiStream::new("gemini-test".into());
+        let chunk = s
+            .read(&serde_json::json!({
+                "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+                "usageMetadata": {"promptTokenCount": 12, "totalTokenCount": 12},
+            }))
+            .expect("a chunk")
+            .expect("not an error");
+        let choice = &chunk.choices[0];
+        assert_eq!(choice.finish_reason.as_deref(), Some("content_filter"));
+        assert!(
+            choice
+                .delta
+                .refusal
+                .as_deref()
+                .is_some_and(|r| r.contains("PROHIBITED_CONTENT"))
+        );
+        assert_eq!(
+            choice.delta.refusal_category.as_deref(),
+            Some("prohibited_content")
+        );
+        assert!(chunk.usage.is_some(), "the prompt was still billed");
+
+        let whole = gemini_to_openai(&serde_json::json!({
+            "promptFeedback": {"blockReason": "SAFETY"},
+        }))
+        .expect("a response");
+        assert_eq!(
+            whole.choices[0].finish_reason.as_deref(),
+            Some("content_filter")
+        );
     }
 
     /// A running total on every chunk is what leaves an interrupted Gemini

@@ -644,6 +644,52 @@ impl Passed {
     }
 }
 
+/// A provider's stream, with the chunks that carry nothing a caller is shown
+/// held back until one that does arrives, or until the stream fails.
+///
+/// A provider can begin a stream with a 200 and then report a failure inside
+/// it: an `error` event, an error object in place of a chunk, a finish reason
+/// that marks the reply unusable. Once the body is handed to the caller, a
+/// failure can only cut it. Held until the first chunk with something in it,
+/// a failure that comes before any output is returned as the call's failure
+/// instead, so the router tries the next route as it would for a failed
+/// response. The chunks held are only envelopes and usage, and are sent on
+/// ahead of the rest.
+async fn held_until_said(
+    mut chunks: futures::stream::BoxStream<
+        'static,
+        Result<outturn_core::llm::StreamChunk, ProviderError>,
+    >,
+) -> Result<
+    futures::stream::BoxStream<'static, Result<outturn_core::llm::StreamChunk, ProviderError>>,
+    ProviderError,
+> {
+    let mut held = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        let said = chunk
+            .choices
+            .iter()
+            .any(|c| c.finish_reason.is_some() || says_anything(&c.delta));
+        held.push(Ok(chunk));
+        if said {
+            break;
+        }
+    }
+    Ok(futures::stream::iter(held).chain(chunks).boxed())
+}
+
+/// Whether a delta carries anything beyond the envelope.
+fn says_anything(delta: &outturn_core::llm::Delta) -> bool {
+    let some = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+    some(&delta.content)
+        || some(&delta.reasoning)
+        || some(&delta.reasoning_content)
+        || some(&delta.refusal)
+        || delta.tool_calls.is_some()
+        || delta.thinking_block.is_some()
+}
+
 /// Why a model's failure moved the request along, as a clause.
 fn passed_because(e: &ProviderError) -> &'static str {
     if e.is_model_gone() {
@@ -1021,7 +1067,9 @@ async fn chat_completions_stream(
         // Dropping the call is the stop: it closes the connection, which is
         // the only "never mind" a provider understands.
         let called = tokio::select! {
-            called = provider.chat_completion_stream(&request) => called,
+            called = async {
+                held_until_said(provider.chat_completion_stream(&request).await?).await
+            } => called,
             _ = stopped(&stop_rx) => {
                 let stop = stop_rx.borrow().clone();
                 let line = trailer(pending, stop);
@@ -1193,6 +1241,57 @@ pub fn routes(state: Arc<GatewayState>) -> Router {
 mod tests {
     use super::*;
     use outturn_core::egress::internal::Internal;
+
+    fn chunk(delta: outturn_core::llm::Delta) -> outturn_core::llm::StreamChunk {
+        outturn_core::llm::StreamChunk {
+            id: "c".into(),
+            object: "chat.completion.chunk".into(),
+            created: 0,
+            model: "m".into(),
+            choices: vec![outturn_core::llm::StreamChoice {
+                index: 0,
+                delta,
+                finish_reason: None,
+            }],
+            usage: None,
+            service_tier: None,
+        }
+    }
+
+    /// A failure reported after an opening chunk with nothing in it is the
+    /// call's failure, so the next route is tried.
+    #[tokio::test]
+    async fn a_failure_before_any_output_is_the_calls_failure() {
+        let stream = futures::stream::iter(vec![
+            Ok(chunk(Default::default())),
+            Err(ProviderError::malformed_reply("MALFORMED_FUNCTION_CALL")),
+        ])
+        .boxed();
+        let got = held_until_said(stream).await;
+        assert!(got.is_err_and(|e| e.is_malformed_reply()));
+    }
+
+    /// Once something has been said, a later failure is left in the stream,
+    /// and everything held is sent on in order.
+    #[tokio::test]
+    async fn a_failure_after_output_stays_in_the_stream() {
+        let stream = futures::stream::iter(vec![
+            Ok(chunk(Default::default())),
+            Ok(chunk(outturn_core::llm::Delta {
+                content: Some("Hello".into()),
+                ..Default::default()
+            })),
+            Err(ProviderError::RateLimited),
+        ])
+        .boxed();
+        let got: Vec<_> = held_until_said(stream)
+            .await
+            .expect("output came first")
+            .collect()
+            .await;
+        assert_eq!(got.len(), 3);
+        assert!(got[0].is_ok() && got[1].is_ok() && got[2].is_err());
+    }
 
     fn route(base_url: &str) -> routing::Route {
         routing::Route {

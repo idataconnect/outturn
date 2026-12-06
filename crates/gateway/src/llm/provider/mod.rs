@@ -214,8 +214,43 @@ impl ProviderError {
     /// request was taken and answered, at length, and the answer is unusable.
     pub fn is_malformed_reply(&self) -> bool {
         match self {
-            Self::Upstream { detail, .. } => detail.contains("Failed to parse tool call arguments"),
+            Self::Upstream { detail, .. } => {
+                detail.contains("Failed to parse tool call arguments")
+                    || detail.starts_with(MALFORMED_PREFIX)
+            }
             _ => false,
+        }
+    }
+
+    /// Builds the error for a reply the provider itself marked as unusable:
+    /// Gemini's `MALFORMED_FUNCTION_CALL` finish, say, or a relay passing on
+    /// that the model it reached gave one. `reason` is the provider's own
+    /// name for it.
+    ///
+    /// Given a 5xx status so the router moves on to the next route, as it
+    /// does for the llama.cpp case above, and recognized by
+    /// [`Self::is_malformed_reply`] from the prefix.
+    pub fn malformed_reply(reason: &str) -> Self {
+        Self::Upstream {
+            status: Some(502),
+            detail: format!("{MALFORMED_PREFIX} ({reason})"),
+        }
+    }
+
+    /// Builds the error for a failure the provider reported inside a stream
+    /// it had already begun with a 200, from the status it would have
+    /// answered with and its error object.
+    ///
+    /// 429 becomes `RateLimited`, as in [`Self::from_response`]. The error
+    /// object is kept as `{"error": ...}` after the status, the shape
+    /// `reason_in` reads the provider's message from.
+    pub fn reported(status: u16, error: &serde_json::Value) -> Self {
+        if status == 429 {
+            return Self::RateLimited;
+        }
+        Self::Upstream {
+            status: Some(status),
+            detail: format!("{status}: {}", serde_json::json!({ "error": error })),
         }
     }
 
@@ -290,6 +325,9 @@ impl std::fmt::Display for ProviderError {
             Self::Unreached(detail) => {
                 write!(f, "the model provider could not be reached: {detail}")
             }
+            Self::Upstream { detail, .. } if detail.starts_with(MALFORMED_PREFIX) => {
+                write!(f, "{detail}")
+            }
             Self::Upstream { .. } if self.is_malformed_reply() => write!(
                 f,
                 "the model wrote a tool call its arguments could not be read \
@@ -331,6 +369,9 @@ impl std::fmt::Display for ProviderError {
         }
     }
 }
+
+/// How the detail of a [`ProviderError::malformed_reply`] begins.
+const MALFORMED_PREFIX: &str = "the model's provider marked its reply as unusable";
 
 /// The provider's own explanation, where its error body has one.
 ///
@@ -627,5 +668,29 @@ mod tests {
         assert!(e.is_malformed_reply());
         assert!(e.to_string().contains("cut off"), "{e}");
         assert!(!upstream("500: out of memory").is_malformed_reply());
+    }
+
+    #[test]
+    fn a_reply_the_provider_marked_unusable_is_a_malformed_reply() {
+        let e = ProviderError::malformed_reply("MALFORMED_FUNCTION_CALL");
+        assert!(e.is_malformed_reply());
+        assert!(!e.is_client_error());
+        assert!(!e.may_have_been_taken());
+        assert!(e.to_string().contains("MALFORMED_FUNCTION_CALL"), "{e}");
+    }
+
+    #[test]
+    fn a_failure_reported_in_a_stream_says_the_providers_message() {
+        let e = ProviderError::reported(
+            529,
+            &serde_json::json!({"type": "overloaded_error", "message": "Overloaded"}),
+        );
+        assert_eq!(e.to_string(), "the model provider failed: Overloaded");
+        assert!(!e.is_client_error());
+        assert!(!e.may_have_been_taken());
+        assert!(matches!(
+            ProviderError::reported(429, &serde_json::json!({})),
+            ProviderError::RateLimited
+        ));
     }
 }
