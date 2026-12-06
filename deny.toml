@@ -70,7 +70,7 @@ highlight = "all"
 # ed25519-dalek 3; the 0.10 generation below is linked only for:
 #
 #   - wasmtime, through cranelift-codegen, which hashes compiled code with
-#     sha2 0.10 -- still so in 50.0.1, its newest release (wasmtime-environ
+#     sha2 0.10 -- still so in 51.0.1, its newest release (wasmtime-environ
 #     no longer does);
 #   - sqlx (sqlx-core, sqlx-macros-core), for Postgres SCRAM auth -- still so
 #     in 0.9.0, its newest release;
