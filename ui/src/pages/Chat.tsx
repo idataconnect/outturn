@@ -77,7 +77,7 @@ export default function Chat({ draft = false }: { draft?: boolean }) {
   // A title arriving over the feed -- the namer's, after the first turn, or
   // a rename from another tab -- lands in the list the sidebar draws from.
   /** Filled by the composer; read by the runtime as a message is sent. */
-  const takeAttachments = useRef<(() => string) | null>(null)
+  const takeAttachmentsRef = useRef<(() => string) | null>(null)
 
   // Who a new chat could be with: the agents this reader may start one with
   // and that will answer, which the API says rather than this page guessing.
@@ -136,7 +136,7 @@ export default function Chat({ draft = false }: { draft?: boolean }) {
     // Read as a message is sent. Held in a ref filled by the composer, which
     // is where the attachments are: the runtime is created here, and the two
     // would otherwise have no way to meet.
-    () => takeAttachments.current?.() ?? '',
+    () => takeAttachmentsRef.current?.() ?? '',
     fresh,
     // What the agent stores lands in the same panel as what the composer
     // does, so it is told the same way.
@@ -728,7 +728,7 @@ export default function Chat({ draft = false }: { draft?: boolean }) {
                   focusRequest={focusRequest}
                   sessionId={active}
                   onStoredChange={onStoredChange}
-                  takeAttachments={takeAttachments}
+                  takeAttachmentsRef={takeAttachmentsRef}
                   onLoadEarlier={loadEarlier}
                   loadingEarlier={loadingEarlier}
                 />
