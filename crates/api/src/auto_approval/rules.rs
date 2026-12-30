@@ -322,19 +322,22 @@ async fn count(
         let state: String = r.get("state");
         let payload: serde_json::Value = r.get("payload");
         let requires = kind.strip_prefix("approval.").unwrap_or_default();
-        let host = payload["host"].as_str().unwrap_or_default();
-        let method = payload["method"].as_str().unwrap_or_default();
-        let path = payload["path"].as_str().unwrap_or_default();
-        let Some((_, row)) = rows.iter_mut().find(|(d, _)| {
-            d.gate.requires == requires && d.gate.covers_request(host, method, path)
-        }) else {
-            continue;
-        };
-        row.asked += 1;
-        match state.as_str() {
-            "resolved" => row.approved += 1,
-            "cancelled" => row.declined += 1,
-            _ => {}
+        // Each request an approval covered was asked about.
+        for request in crate::gated::requests_of(&payload) {
+            let host = request["host"].as_str().unwrap_or_default();
+            let method = request["method"].as_str().unwrap_or_default();
+            let path = request["path"].as_str().unwrap_or_default();
+            let Some((_, row)) = rows.iter_mut().find(|(d, _)| {
+                d.gate.requires == requires && d.gate.covers_request(host, method, path)
+            }) else {
+                continue;
+            };
+            row.asked += 1;
+            match state.as_str() {
+                "resolved" => row.approved += 1,
+                "cancelled" => row.declined += 1,
+                _ => {}
+            }
         }
     }
     Ok(())

@@ -879,12 +879,25 @@ pub async fn evidence(
     .map_err(internal)?;
 
     let trial = sqlx::query(
-        "select count(*) filter (where state = 'resolved') as approved, \
-                count(*) filter (where state = 'cancelled') as declined, \
+        // Counted per request, of the ones each approval covered. A decline is
+        // of the whole approval, so it disagrees with the policy only where the
+        // policy would have let every request of it through.
+        "with asked as ( \
+             select i.state, r.would, bool_and(r.would) over (partition by i.id) as whole \
+             from action_items i \
+             cross join lateral ( \
+                 select coalesce(q->>'would_auto_approve' = $2::text, false) as would \
+                 from jsonb_array_elements( \
+                     jsonb_build_array(i.payload) \
+                     || coalesce(i.payload->'also', '[]'::jsonb)) q) r \
+             where i.workspace_id = $1 and i.kind like 'approval.%' \
+               and (i.payload->>'would_auto_approve' = $2::text \
+                    or i.payload->'also' @> jsonb_build_array( \
+                        jsonb_build_object('would_auto_approve', $2::text)))) \
+         select count(*) filter (where state = 'resolved') as approved, \
+                count(*) filter (where state = 'cancelled' and whole) as declined, \
                 count(*) filter (where state = 'pending') as pending \
-         from action_items \
-         where workspace_id = $1 and kind like 'approval.%' \
-           and payload->>'would_auto_approve' = $2::text",
+         from asked where would",
     )
     .bind(claims.workspace_id)
     .bind(id)
@@ -906,13 +919,22 @@ pub async fn evidence(
             .fetch_all(&state.pool)
             .await
             .map_err(internal)?;
+            // One for each request an approval covered, the latest first as
+            // the rows are.
             let asked: Vec<Asked> = rows
                 .iter()
-                .map(|r| Asked {
-                    item_id: r.get("id"),
-                    at: r.get("created_at"),
-                    payload: r.get("payload"),
-                    state: r.get("state"),
+                .flat_map(|r| {
+                    let payload: serde_json::Value = r.get("payload");
+                    let mut requests: Vec<Asked> = crate::gated::requests_of(&payload)
+                        .map(|request| Asked {
+                            item_id: r.get("id"),
+                            at: r.get("created_at"),
+                            payload: request.clone(),
+                            state: r.get("state"),
+                        })
+                        .collect();
+                    requests.reverse();
+                    requests
                 })
                 .collect();
             // The money operations reached now, as a turn prepared now would
@@ -1070,14 +1092,17 @@ pub async fn amounts(
     }
     let days = query.days.unwrap_or(30).clamp(1, 365);
     let rows = sqlx::query(
-        "select payload->'money'->>'currency' as currency, \
-                (payload->'money'->>'minor_units')::int as minor_units, \
+        // Every request an approval covered, not only the first.
+        "select q->'money'->>'currency' as currency, \
+                (q->'money'->>'minor_units')::int as minor_units, \
                 count(*) as approved, \
-                max((payload->'money'->>'amount')::bigint) as max, \
-                sum((payload->'money'->>'amount')::bigint)::bigint as total \
+                max((q->'money'->>'amount')::bigint) as max, \
+                sum((q->'money'->>'amount')::bigint)::bigint as total \
          from action_items \
+         cross join lateral jsonb_array_elements( \
+             jsonb_build_array(payload) || coalesce(payload->'also', '[]'::jsonb)) q \
          where workspace_id = $1 and kind = 'approval.' || $2 and state = 'resolved' \
-           and not (payload ? 'followup') and payload ? 'money' \
+           and not (payload ? 'followup') and q ? 'money' \
            and created_at > now() - make_interval(days => $3) \
          group by 1, 2 order by 1",
     )
