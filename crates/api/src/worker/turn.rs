@@ -1274,18 +1274,14 @@ impl Worker {
         let askers_hosts = crate::egress::asker_hosts(&self.pool, payload.workspace_id)
             .await
             .map_err(|e| anyhow::anyhow!("egress rules: {e}"))?;
-        let waiting: Vec<&crate::held::Held> = held
-            .iter()
-            .filter(|h| h.waiting())
-            // Matched as a rule matches, not compared as strings: a request
-            // to `books.example.com.` is the host `books.example.com` is.
-            .filter(|h| {
-                h.asker == asker
-                    || !askers_hosts
-                        .iter()
-                        .any(|r| outturn_core::egress::rule::host_matches(r, &h.host()))
-            })
-            .collect();
+        // Matched as a rule matches, not compared as strings: a request to
+        // `books.example.com.` is the host `books.example.com` is.
+        let waiting = crate::held::sendable(&held, |h| {
+            h.asker == asker
+                || !askers_hosts
+                    .iter()
+                    .any(|r| outturn_core::egress::rule::host_matches(r, &h.host()))
+        });
         let held_gates = (!waiting.is_empty()).then(|| {
             outturn_core::egress::gate::Gates::of(gates.clone())
                 .with_grants(waiting.iter().map(|h| h.grant()).collect())

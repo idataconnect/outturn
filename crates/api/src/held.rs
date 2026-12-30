@@ -479,6 +479,24 @@ fn decoded<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// The held requests a turn is handed to send, in the order they were made.
+/// `may_go` says whether this turn may send one at all.
+///
+/// Requests approved together go in order, so once one of an approval has to
+/// wait -- this turn may not send it, or an earlier send of it is unresolved --
+/// the later ones of that approval wait too.
+pub fn sendable(held: &[Held], may_go: impl Fn(&Held) -> bool) -> Vec<&Held> {
+    let mut waiting_on: std::collections::HashSet<Uuid> = Default::default();
+    held.iter()
+        .filter(|h| {
+            if h.in_flight() || (h.waiting() && !may_go(h)) {
+                waiting_on.insert(h.item_id);
+            }
+            h.waiting() && !waiting_on.contains(&h.item_id)
+        })
+        .collect()
+}
+
 /// What the runtime is told back: the sentence the model reads in place of the
 /// refusal, decided here because this is where the next step is decided.
 #[derive(Debug, Serialize)]
@@ -607,6 +625,15 @@ pub async fn report(
             StatusCode::NOT_FOUND,
             "no such request is held in this conversation".to_string(),
         ))?;
+    // Stopped already, when the request before it in its approval was settled.
+    // The runtime reports the same thing for each request it skipped.
+    if held.state == "unsent"
+        && input.outcome == earlier_failed()
+        && held.outcome.as_ref() == Some(&input.outcome)
+        && let Some(told) = held.told()
+    {
+        return Ok(Json(Recorded { told }));
+    }
     if !held.waiting() && !held.in_flight() {
         // Already answered by another turn, or decided by a person since.
         // Refused rather than overwritten: one answer is what a yes is worth.
@@ -625,8 +652,42 @@ pub async fn report(
     Ok(Json(Recorded { told }))
 }
 
+/// The outcome of a request that was not sent because one approved with it, and
+/// made before it, did not go through.
+fn earlier_failed() -> Outcome {
+    Outcome::Refused {
+        message: wire::EARLIER_FAILED.to_string(),
+    }
+}
+
+/// Marks the later requests of an approval as not sent, and returns their ids.
+///
+/// Written with the outcome that stops them. The runtime also stops at the
+/// first failure, but only within one run: without this, a turn retried after
+/// its pod was lost would be handed the rest and send them.
+async fn stop_later(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    held: &Held,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let outcome = serde_json::to_value(earlier_failed())
+        .map_err(|e| sqlx::Error::Encode(e.to_string().into()))?;
+    sqlx::query_scalar(
+        "update held_requests set state = 'unsent', outcome = $4, settled_at = now() \
+         where workspace_id = $1 and item_id = $2 and id > $3 and state = 'approved' \
+         returning id",
+    )
+    .bind(workspace_id)
+    .bind(held.item_id)
+    .bind(held.id)
+    .bind(outcome)
+    .fetch_all(&mut **tx)
+    .await
+}
+
 /// Writes what a send came to, and asks a person again where it did not go
-/// or may have.
+/// or may have. Where it did not go through, the requests approved with it that
+/// come after it are stopped and asked about too.
 async fn settle(
     state: &ApiState,
     payload: &super::worker::ChatTurnPayload,
@@ -679,10 +740,31 @@ async fn settle(
             "that request was answered meanwhile".to_string(),
         ));
     }
+    // Not where it is to be tried again: it goes first on the next turn, and
+    // the rest follow only if it goes through.
+    let stopped = if wire::succeeded(outcome) || next == Next::Again {
+        Vec::new()
+    } else {
+        stop_later(&mut tx, payload.workspace_id, held)
+            .await
+            .map_err(internal)?
+    };
     tx.commit().await.map_err(internal)?;
 
     if matches!(next, Next::Unsent | Next::Unknown) {
         ask_again(state, held, next == Next::Unknown, outcome).await;
+    }
+    if !stopped.is_empty() {
+        match in_session(&state.pool, payload.workspace_id, payload.session_id).await {
+            Ok(all) => {
+                for later in all.iter().filter(|h| stopped.contains(&h.id)) {
+                    ask_again(state, later, false, &earlier_failed()).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(held_id = %held.id, error = %e, "nobody was asked about the requests stopped after this one");
+            }
+        }
     }
 
     tracing::info!(
@@ -879,5 +961,48 @@ mod tests {
             message: "not allowed".into(),
         };
         assert_eq!(next(&refused, 0, true), Next::Unsent);
+    }
+
+    fn held(item_id: Uuid, state: &str) -> Held {
+        Held {
+            id: Uuid::now_v7(),
+            item_id,
+            job_id: Uuid::nil(),
+            requires: "charge".into(),
+            shape: String::new(),
+            state: state.into(),
+            attempts: 0,
+            operation: None,
+            method: "POST".into(),
+            url: "https://pay.example.com/charges".into(),
+            headers: vec![],
+            body: None,
+            outcome: None,
+            settled_at: None,
+            approved_by: SOMEBODY.into(),
+            asker: None,
+        }
+    }
+
+    /// A request that has to wait keeps the ones after it in its approval
+    /// waiting too, and nothing else.
+    #[test]
+    fn requests_approved_together_wait_for_the_ones_before_them() {
+        let (set, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let all = [
+            held(set, "spent"),
+            held(set, "approved"),
+            held(other, "approved"),
+            held(set, "approved"),
+        ];
+        let ids = |sent: Vec<&Held>| sent.iter().map(|h| h.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(sendable(&all, |_| true)),
+            [all[1].id, all[2].id, all[3].id]
+        );
+        assert_eq!(ids(sendable(&all, |h| h.id != all[1].id)), [all[2].id]);
+
+        let lost = [held(set, "sending"), held(set, "approved")];
+        assert!(sendable(&lost, |_| true).is_empty());
     }
 }

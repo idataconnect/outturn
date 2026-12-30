@@ -562,7 +562,12 @@ id, which rides on UUIDv7). Once one is not answered below 400 -- refused, not
 sent, no answer, or a 4xx or 5xx -- the rest of that approval are not sent and
 are reported as refused (`egress::held::EARLIER_FAILED`), which puts each in
 front of a person again as *approved, but could not be sent*. The model reads,
-call by call, what went, what failed and what was not tried. Separate requests
+call by call, what went, what failed and what was not tried. The API stops
+them too, in the transaction that records the failure (`held::stop_later`):
+the runtime's own stop lasts one run, and a turn retried after its pod was lost
+would otherwise send the rest while a person was asked whether the first
+happened. A request that has to wait -- for its asker's turn, say -- keeps the
+later ones of its approval waiting with it (`held::sendable`). Separate requests
 are never atomic from outside the service; what this promises is that a person
 approved exactly this sequence and is told exactly how far it got. Where a
 service offers one request for several changes -- a spreadsheet's batch update
