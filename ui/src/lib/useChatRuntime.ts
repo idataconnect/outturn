@@ -89,6 +89,9 @@ export type PendingApproval = {
   path?: string | null
   /** The other requests the same turn made, answered together with this one. */
   also?: AlsoRequest[] | null
+  /** Read while its turn was still running, so more requests may yet join it
+   *  and it cannot be answered. */
+  gathering?: boolean | null
 }
 
 export type Annotated = Message & {

@@ -1287,6 +1287,7 @@ async fn the_gated_calls_of_one_turn_are_one_approval() {
         history["awaiting"]["also"][0]["path"], "/values/D6",
         "{body}"
     );
+    assert_eq!(history["awaiting"]["gathering"], true, "{body}");
 
     // Not answerable while the turn runs: more of its calls may yet join. The
     // inbox is told so, and an answer is refused as too early.
@@ -1311,11 +1312,30 @@ async fn the_gated_calls_of_one_turn_are_one_approval() {
         items(&body)[0]["payload"].get("gathering").is_none(),
         "{body}"
     );
+    let (_, body) = get_with_cookie(
+        &h,
+        &format!("/v1/agent-sessions/{session}/messages"),
+        &admin,
+    )
+    .await;
+    let history: Value = serde_json::from_str(&body).expect("json");
+    assert!(history["awaiting"]["gathering"].is_null(), "{body}");
+
+    // An answer to fewer requests than it covers came from a card read before
+    // the rest joined, and is refused.
     let (status, body) = post_with_cookie(
         &h,
         &format!("/v1/approvals/{}/answer", items_raised[0]),
         &admin,
-        r#"{"approved":true}"#,
+        r#"{"approved":true,"requests":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = post_with_cookie(
+        &h,
+        &format!("/v1/approvals/{}/answer", items_raised[0]),
+        &admin,
+        r#"{"approved":true,"requests":2}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

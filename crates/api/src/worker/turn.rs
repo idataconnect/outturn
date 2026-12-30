@@ -284,6 +284,22 @@ impl Worker {
             },
         )
         .await;
+
+        // An approval the turn raised outlives it. A card read while the turn
+        // ran shows it as still gathering, so it is given again.
+        if let Ok(Some(_)) = self
+            .actions
+            .approval_on_session(payload.workspace_id, payload.session_id)
+            .await
+        {
+            self.announce_waiting(
+                payload,
+                None,
+                "Paused: this needs somebody to approve it",
+                true,
+            )
+            .await;
+        }
     }
 
     /// Says that a turn was held, to whoever has the conversation open.
@@ -302,6 +318,19 @@ impl Worker {
     /// because a refusal that could not be announced is still a refusal and
     /// failing the job over it would retry work that is meant not to run.
     async fn announce_hold(&self, payload: &ChatTurnPayload, why: &str, resumable: bool) {
+        self.announce_waiting(payload, Some(payload.message_id), why, resumable)
+            .await
+    }
+
+    /// The same, naming the prompt whose turn was kept. `None` where no turn
+    /// was: somebody stopped it, and the approval it raised is still open.
+    async fn announce_waiting(
+        &self,
+        payload: &ChatTurnPayload,
+        parked: Option<Uuid>,
+        why: &str,
+        resumable: bool,
+    ) {
         // The approval waiting on somebody, where one is. Carried on the event so
         // a reader watching this conversation can answer it without going to find
         // a queue -- the person who triggered a hold is usually the person who can
@@ -337,7 +366,7 @@ impl Worker {
             "chat.held",
             serde_json::json!({
                 "message": why,
-                "message_id": payload.message_id,
+                "message_id": parked,
                 // Whether anything the reader does will start it again. A stop
                 // latches and waits for a person; a suspension lifts when the
                 // hold does.
@@ -1775,6 +1804,17 @@ impl Worker {
             // stopped.
             self.announce_hold(&payload, "Paused: this needs somebody to approve it", true)
                 .await;
+        } else if stopped && reply.awaiting_approval {
+            // Stopped after raising an approval, which is still open and can
+            // now be answered. A card or an inbox read while the turn ran shows
+            // it as still gathering, so both are given it again, whole.
+            self.announce_waiting(
+                &payload,
+                None,
+                "Paused: this needs somebody to approve it",
+                true,
+            )
+            .await;
         }
 
         // A conversation that has had a turn and still has no name gets one

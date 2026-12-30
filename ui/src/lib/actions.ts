@@ -97,13 +97,16 @@ export function markFollowUpDone(itemId: string) {
 
 export function answerApproval(
   itemId: string,
-  input: { approved: boolean; note?: string },
+  /** `requests` is how many the person was shown. The API refuses an answer to
+   *  a different number than the approval covers. */
+  input: { approved: boolean; note?: string; requests?: number },
 ) {
   return api<{ resumed: number }>(`/v1/approvals/${itemId}/answer`, {
     method: 'POST',
     body: JSON.stringify({
       approved: input.approved,
       note: input.note,
+      requests: input.requests,
     }),
   })
 }

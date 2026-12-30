@@ -247,7 +247,7 @@ export default function ApprovalPrompt({
       if (followup) {
         await (approved ? resendFollowUp : markFollowUpDone)(approval.item_id)
       } else {
-        await answerApproval(approval.item_id, { approved })
+        await answerApproval(approval.item_id, { approved, requests: also.length + 1 })
       }
       onAnswered()
     } catch (e) {

@@ -599,9 +599,19 @@ early (425, `too_early`), which the card shows the same way rather than as a
 failure. When the turn parks the item is announced again, the inbox reads the
 whole set, and the buttons -- which name how many requests they answer --
 come back. A click is never repeated on the person's behalf, since what they
-would approve may have grown. The conversation's card is unaffected: it
-appears only once the turn has parked. A turn that dies before parking leaves
-its job not running, so the item becomes answerable rather than stuck.
+would approve may have grown. The conversation's card appears when the turn
+parks, but a conversation opened while the turn runs is given it too, marked
+`gathering` the same way; the turn parking, being stopped or failing sends the
+whole approval again. An answer says how many requests the person was shown,
+and is refused where the approval covers a different number. A turn that dies
+before parking leaves its job not running, so the item becomes answerable rather
+than stuck.
+
+**Counted by request.** The evidence for a policy, the amounts behind an offer
+and the counts on the rules page read every request an approval covered
+(`gated::requests_of`), not only the first. A declined approval counts as
+disagreeing with a policy in trial only where the policy would have let all of
+it through, since nobody said which request was the reason.
 
 ### Not settled
 

@@ -164,11 +164,15 @@ impl PostgresChatStore {
         use super::super::actions::ActionStore as _;
         let awaiting = match workspace_id {
             Some(workspace_id) => {
-                super::super::actions::PostgresActionStore::new(self.pool.clone())
+                let mut open = super::super::actions::PostgresActionStore::new(self.pool.clone())
                     .approval_on_session(workspace_id, session_id)
                     .await
-                    .map_err(|e| ChatError::Internal(e.to_string()))?
-                    .map(|item| super::super::gated::answerable(&item))
+                    .map_err(|e| ChatError::Internal(e.to_string()))?;
+                // Read while its turn runs, it may not be all there yet.
+                super::super::gated::mark_gathering(&self.pool, open.as_mut_slice())
+                    .await
+                    .map_err(internal)?;
+                open.map(|item| super::super::gated::answerable(&item))
             }
             None => None,
         };

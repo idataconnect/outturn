@@ -91,7 +91,7 @@ describe('ApprovalPrompt', () => {
   it('approves the one request shown', async () => {
     show()
     await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
-    expect(answer).toHaveBeenCalledWith('item-1', { approved: true })
+    expect(answer).toHaveBeenCalledWith('item-1', { approved: true, requests: 1 })
   })
 
   /// A decline settles the item and leaves the conversation paused, so it must
@@ -99,7 +99,7 @@ describe('ApprovalPrompt', () => {
   it('declines as a decline', async () => {
     show()
     await userEvent.click(screen.getByRole('button', { name: 'Decline' }))
-    expect(answer).toHaveBeenCalledWith('item-1', { approved: false })
+    expect(answer).toHaveBeenCalledWith('item-1', { approved: false, requests: 1 })
   })
 
   it('tells the caller once it is answered', async () => {
