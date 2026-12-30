@@ -161,6 +161,8 @@ pub async fn held_for_item(
 pub struct Held {
     pub id: Uuid,
     pub item_id: Uuid,
+    /// The turn it was refused on.
+    pub job_id: Uuid,
     pub requires: String,
     pub shape: String,
     pub state: String,
@@ -391,6 +393,7 @@ pub async fn in_session(
     type Row = (
         Uuid,
         Uuid,
+        Uuid,
         String,
         String,
         String,
@@ -406,7 +409,7 @@ pub async fn in_session(
         Option<Uuid>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "select h.id, h.item_id, h.requires, h.shape, h.state, h.attempts, h.operation, \
+        "select h.id, h.item_id, h.job_id, h.requires, h.shape, h.state, h.attempts, h.operation, \
                 h.method, h.url, h.headers, h.body, h.outcome, h.settled_at, u.display_name, \
                 h.asker \
          from held_requests h left join users u on u.id = h.approved_by \
@@ -422,6 +425,7 @@ pub async fn in_session(
             |(
                 id,
                 item_id,
+                job_id,
                 requires,
                 shape,
                 state,
@@ -439,6 +443,7 @@ pub async fn in_session(
                 Ok(Held {
                     id,
                     item_id,
+                    job_id,
                     requires,
                     shape,
                     state,

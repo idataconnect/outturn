@@ -539,6 +539,33 @@ fn is_held_call(
         })
 }
 
+/// Whether a refused call is exactly the request that was held: the same URL
+/// with its query, and the same body where the call says what it was. An
+/// operation's arguments are not its body, so there only the URL is compared.
+///
+/// The shape alone cannot tell apart two calls of one turn that differ in the
+/// query or in a field the gate does not bind.
+fn is_exact_call(
+    held: &crate::held::Held,
+    arguments: Option<&serde_json::Value>,
+    result: &str,
+) -> bool {
+    let parsed = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+    let same_url = |call: &serde_json::Value| {
+        let url = |u: &str| reqwest::Url::parse(u).ok();
+        call["url"]
+            .as_str()
+            .and_then(url)
+            .is_some_and(|u| url(&held.url) == Some(u))
+    };
+    match arguments.and_then(|a| a.as_str()).and_then(parsed) {
+        Some(call) if call["url"].is_string() => {
+            same_url(&call) && call["body"].as_str() == held.body.as_deref()
+        }
+        _ => parsed(result).is_some_and(|echoed| same_url(&echoed)),
+    }
+}
+
 /// Whether a refused call and a held request are one call, with each bound
 /// field compared for what it says rather than how it is spelled.
 ///
@@ -718,31 +745,52 @@ pub(super) fn answered(
     let mut answering: std::collections::HashMap<usize, &crate::held::Held> =
         std::collections::HashMap::new();
     let mut sending: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
-    for h in held {
-        let found = projected.iter().enumerate().rev().find(|(i, message)| {
-            if message["role"] != "tool" || answering.contains_key(i) {
-                return false;
+    // Turn by turn as they were held, and the last held of a turn first, since
+    // each takes the latest refusal that is its call: two requests of one shape
+    // held by one turn then take their refusals in the order they were made.
+    let mut turns: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+    for (i, h) in held.iter().enumerate() {
+        turns.entry(h.job_id).or_insert(i);
+    }
+    let mut order: Vec<&crate::held::Held> = held.iter().collect();
+    order.sort_by_key(|h| (turns[&h.job_id], std::cmp::Reverse(h.id)));
+    let mut matched: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    // The refusals that are exactly a held request are taken first, and what is
+    // left is matched by shape.
+    for exact in [true, false] {
+        for h in &order {
+            if matched.contains(&h.id) {
+                continue;
             }
-            if sources
-                .as_deref()
-                .and_then(|s| s.get(*i))
-                .is_some_and(|source| *source > h.id)
-            {
-                return false;
-            }
-            let text = text_of(message);
-            let args = message["tool_call_id"]
-                .as_str()
-                .and_then(|id| arguments.get(id));
-            text.contains(outturn_core::egress::gate::GATED_MARK)
-                && is_held_call(gates, h, args, &without_mark(&text))
-        });
-        if let Some((i, message)) = found {
-            answering.insert(i, h);
-            if h.waiting()
-                && let Some(id) = message["tool_call_id"].as_str()
-            {
-                sending.insert(h.id, id.to_string());
+            let found = projected.iter().enumerate().rev().find(|(i, message)| {
+                if message["role"] != "tool" || answering.contains_key(i) {
+                    return false;
+                }
+                if sources
+                    .as_deref()
+                    .and_then(|s| s.get(*i))
+                    .is_some_and(|source| *source > h.id)
+                {
+                    return false;
+                }
+                let text = text_of(message);
+                if !text.contains(outturn_core::egress::gate::GATED_MARK) {
+                    return false;
+                }
+                let args = message["tool_call_id"]
+                    .as_str()
+                    .and_then(|id| arguments.get(id));
+                let result = without_mark(&text);
+                is_held_call(gates, h, args, &result) && (!exact || is_exact_call(h, args, &result))
+            });
+            if let Some((i, message)) = found {
+                matched.insert(h.id);
+                answering.insert(i, h);
+                if h.waiting()
+                    && let Some(id) = message["tool_call_id"].as_str()
+                {
+                    sending.insert(h.id, id.to_string());
+                }
             }
         }
     }
@@ -1297,6 +1345,7 @@ mod projection_tests {
         crate::held::Held {
             id: Uuid::now_v7(),
             item_id: Uuid::now_v7(),
+            job_id: Uuid::now_v7(),
             requires: "charge".into(),
             shape: grant_for(BOOKING_A).keyed_on,
             state: state.into(),
@@ -1418,6 +1467,68 @@ mod projection_tests {
             .filter(|r| r.contains("Approved by"))
             .count();
         assert_eq!(told, 1);
+    }
+
+    /// Two requests of one turn that share a shape -- they differ in a field
+    /// the gate does not bind -- each answer their own call, whichever order
+    /// the refusals are looked through in.
+    #[test]
+    fn two_requests_of_one_shape_each_answer_their_own_call() {
+        let noted =
+            |note: &str| format!(r#"{{"booking_id":"bk_1","amount_pence":29000,"note":"{note}"}}"#);
+        let job = Uuid::now_v7();
+        let set = |note: &str, state: &str, outcome| crate::held::Held {
+            job_id: job,
+            shape: grant_for(&noted(note)).keyed_on,
+            body: Some(noted(note)),
+            ..held_charge(state, outcome)
+        };
+        let mut projected = refused("c1", &noted("first"));
+        projected.extend(refused("c2", &noted("second")));
+        // The first is retried, which is a third refusal and not a third
+        // request.
+        projected.extend(refused("c3", &noted("first")));
+
+        let waiting = [
+            set("first", "approved", None),
+            set("second", "approved", None),
+        ];
+        assert_eq!(waiting[0].shape, waiting[1].shape);
+        let (_, sending) = answered(projected.clone(), &charge_gate(), &[], &waiting, None);
+        assert_eq!(sending[&waiting[1].id], "c2");
+        assert_eq!(sending[&waiting[0].id], "c3");
+
+        let failed = outturn_core::egress::held::Outcome::Answered {
+            status: 500,
+            headers: Vec::new(),
+            body: "the second failed".into(),
+            truncated: false,
+        };
+        let settled = [
+            set("first", "spent", Some(charged())),
+            set("second", "spent", Some(failed)),
+        ];
+        projected.truncate(4);
+        let (out, _) = answered(projected, &charge_gate(), &[], &settled, None);
+        let told = results(&out);
+        assert!(told[0].contains("ch_1"), "{told:?}");
+        assert!(told[1].contains("the second failed"), "{told:?}");
+    }
+
+    /// Where the calls do not say which body was theirs, as an operation's do
+    /// not, two requests of one shape take their refusals in the order made.
+    #[test]
+    fn two_operations_of_one_shape_are_answered_in_order() {
+        let job = Uuid::now_v7();
+        let held = [(); 2].map(|_| crate::held::Held {
+            job_id: job,
+            ..held_charge("approved", None)
+        });
+        let mut projected = refused_operation("c1", BOOKING_A);
+        projected.extend(refused_operation("c2", BOOKING_A));
+        let (_, sending) = answered(projected, &charge_gate(), &[], &held, None);
+        assert_eq!(sending[&held[0].id], "c1");
+        assert_eq!(sending[&held[1].id], "c2");
     }
 
     /// A refused operation call as the default guest stores it: the
