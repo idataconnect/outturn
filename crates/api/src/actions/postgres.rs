@@ -167,7 +167,12 @@ pub(crate) async fn cancel_for_session(
 
 #[async_trait]
 impl ActionStore for PostgresActionStore {
-    async fn raise(&self, workspace_id: Uuid, item: NewItem) -> Result<Uuid, ActionError> {
+    async fn raise_holding(
+        &self,
+        workspace_id: Uuid,
+        item: NewItem,
+        held: Option<crate::held::NewHeld>,
+    ) -> Result<Uuid, ActionError> {
         validate(&item)?;
         let targets = dedupe_targets(&item.targets);
 
@@ -191,6 +196,11 @@ impl ActionStore for PostgresActionStore {
         .map_err(internal)?;
 
         insert_targets(&mut tx, workspace_id, id, &targets).await?;
+        if let Some(held) = held {
+            crate::held::hold(&mut *tx, id, held)
+                .await
+                .map_err(internal)?;
+        }
 
         // Announced inside the transaction: pg_notify is transactional, so a
         // rollback takes the announcement with it and nobody is woken for an
@@ -532,7 +542,9 @@ impl ActionStore for PostgresActionStore {
         if updated == 0 {
             return Ok(false);
         }
-        crate::held::hold(&mut *tx, held).await.map_err(internal)?;
+        crate::held::hold(&mut *tx, item_id, held)
+            .await
+            .map_err(internal)?;
         let targets = targets_of(&mut tx, workspace_id, item_id).await?;
         announce(
             &mut tx,

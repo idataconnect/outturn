@@ -4155,6 +4155,54 @@ async fn an_approved_request_goes_before_the_guest_and_its_answer_replaces_the_r
     assert!(!sent.contains("Do not retry"), "{sent}");
 }
 
+/// A gated call the API could not hold under the approval already open is told
+/// so, and to be made again: not that it is waiting, and without the mark that
+/// says an answer will take its place. The turn still stops for the open one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_could_not_join_is_told_to_make_it_again() {
+    use outturn::egress::gate::{GATED_MARK, GATED_REFUSAL, Gate, Gates};
+    use outturn::runtime::component::Relayed;
+
+    for (relayed, held) in [(Relayed::NotHeld, false), (Relayed::Held, true)] {
+        let gateway = FakeGateway::start(Behavior::ToolThenReply {
+            name: "fetch_url".into(),
+            arguments: r#"{"method":"POST","url":"https://pay.example.com/charges"}"#.into(),
+            reply: "Never said.".into(),
+        })
+        .await;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut options = options(&gateway, None);
+        options.egress = pay_rule();
+        options.gates = Gates::of(vec![Gate {
+            requires: "charge".into(),
+            host: "pay.example.com".into(),
+            method: "POST".into(),
+            path: "/charges".into(),
+            identified_by: None,
+            binds: vec![],
+        }])
+        .into();
+        options.on_gated = Some(Arc::new(move |_| Box::pin(async move { relayed })));
+        options.on_tool_result = Some({
+            let seen = Arc::clone(&seen);
+            Arc::new(move |outcome: &outturn::runtime::component::ToolOutcome| {
+                seen.lock().unwrap().push(outcome.details.clone());
+            })
+        });
+
+        let finished = runner()
+            .run(&component(), user("Charge it."), String::new(), options)
+            .await
+            .expect("run");
+        assert!(finished.awaiting_approval);
+
+        let seen = seen.lock().unwrap().join("\n");
+        assert_eq!(seen.contains("Make this call again once"), !held, "{seen}");
+        assert_eq!(seen.contains(GATED_REFUSAL), held, "{seen}");
+        assert_eq!(seen.contains(GATED_MARK), held, "{seen}");
+    }
+}
+
 /// Requests approved together go in the order they were made, and once one
 /// does not go through the rest of that approval are not sent: they were asked
 /// for as one piece of work. Each is reported as not sent, so a person is asked

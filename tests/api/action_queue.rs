@@ -661,3 +661,48 @@ async fn a_sent_request_is_still_told_on_a_later_turn() {
 
     finish!(h);
 }
+
+/// A request that cannot be held raises no approval and leaves no hold: one
+/// answered with nothing behind it would send nothing.
+#[tokio::test]
+async fn an_approval_is_not_raised_for_a_request_that_was_not_held() {
+    let h = harness_or_skip!();
+    let acme = h.make_workspace("Acme", "acme").await;
+    let admin = h
+        .login_as("admin@acme.example", None, Some((acme, "admin")))
+        .await;
+    let (session, job, lease) = a_turn_that_may_charge(&h, &admin).await;
+    // Postgres stores no NUL in jsonb, so the insert of this one fails.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/work/gated")
+        .header("authorization", format!("Bearer {TEST_RUNTIME_KEY}"))
+        .header(outturn::api::work::LEASE_HEADER, lease.to_string())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "session_id": session,
+                "job_id": job,
+                "method": "POST",
+                "host": "api.hollowbrook.test",
+                "path": "/charges",
+                "url": "https://api.hollowbrook.test/charges",
+                "headers": [["x-note", "\u{0}"]],
+                "body": HELD_BODY,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, body) = h.send(req).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (_, queue) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    assert!(items(&queue).is_empty(), "{queue}");
+
+    // The conversation is not left held, so the next call is asked about.
+    let (status, body) = report_refused_charge(&h, session, job, lease, HELD_BODY).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let raised: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(raised["held"], true, "{body}");
+
+    finish!(h);
+}

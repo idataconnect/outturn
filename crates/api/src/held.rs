@@ -29,7 +29,6 @@ use super::router::{ApiError, ApiState};
 #[derive(Debug, Clone)]
 pub struct NewHeld {
     pub workspace_id: Uuid,
-    pub item_id: Uuid,
     pub session_id: Uuid,
     pub job_id: Uuid,
     pub requires: String,
@@ -44,9 +43,10 @@ pub struct NewHeld {
     pub asker: Option<Uuid>,
 }
 
-/// Holds one.
+/// Holds one under an item.
 pub async fn hold<'e>(
     executor: impl sqlx::PgExecutor<'e>,
+    item_id: Uuid,
     held: NewHeld,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
@@ -64,7 +64,7 @@ pub async fn hold<'e>(
     )
     .bind(held.workspace_id)
     .bind(id)
-    .bind(held.item_id)
+    .bind(item_id)
     .bind(held.session_id)
     .bind(held.job_id)
     .bind(&held.requires)
@@ -744,14 +744,7 @@ async fn ask_again(state: &ApiState, held: &Held, unknown: bool, outcome: &Outco
     };
     // What this request was, from the item it was held under: the item's own
     // fields where it was the first, and otherwise its entry in `also`.
-    let described = std::iter::once(&item_payload)
-        .chain(
-            item_payload
-                .get("also")
-                .and_then(|a| a.as_array())
-                .into_iter()
-                .flatten(),
-        )
+    let described = super::gated::requests_of(&item_payload)
         .find(|d| d.get("shape").and_then(|s| s.as_str()) == Some(held.shape.as_str()))
         .unwrap_or(&item_payload);
     let mut payload = serde_json::json!({
