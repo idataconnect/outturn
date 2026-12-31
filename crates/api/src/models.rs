@@ -1210,6 +1210,7 @@ async fn record_test_call(
     if let Err(e) = crate::usage::UsageStore::record(
         &store,
         crate::usage::RecordUsage {
+            call_key: Uuid::now_v7(),
             workspace_id: PLATFORM_WORKSPACE,
             agent_id: None,
             session_id: None,

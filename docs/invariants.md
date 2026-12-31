@@ -126,7 +126,11 @@ found against their refusals, so the model is told it was refused after the
 charge went.
 
 **Ordering rides on UUIDv7 keys.** No sequence columns, no offset pagination.
-Cursors are the last id seen; `Uuid::nil()` means the beginning.
+Cursors are the last id seen; `Uuid::nil()` means the beginning. An id is made
+before its row commits, so a reader following the live end can be handed a
+cursor past a row that has yet to appear. The usage export leaves out its
+youngest rows for this reason; see "The settling delay" in
+[usage.md](usage.md).
 
 **Streaming calls need a read timeout, not a total one.** A generation running
 for minutes while producing tokens is fine; silence is not. TCP keepalive

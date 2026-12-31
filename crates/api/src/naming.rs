@@ -170,7 +170,9 @@ async fn naming_model(pool: &sqlx::PgPool, workspace_id: Uuid) -> anyhow::Result
     Ok(links.into_iter().next().map(|first| first.model))
 }
 
-async fn run_one(
+/// Names the session a claimed job is for. Public so a test can run one job
+/// against a gateway of its own.
+pub async fn run_one(
     client: &reqwest::Client,
     gateway_url: &str,
     pool: &sqlx::PgPool,
@@ -312,6 +314,7 @@ async fn run_one(
     if let Err(e) = crate::usage::UsageStore::record(
         &usage_store,
         crate::usage::RecordUsage {
+            call_key: Uuid::now_v7(),
             workspace_id: job.workspace_id,
             // The session's own agent. Naming is the platform's initiative --
             // nobody asked for a title -- but it is done for one agent's
