@@ -310,6 +310,11 @@ pub enum ExecuteEvent {
         /// takes an estimate for a measurement.
         #[serde(default)]
         estimated: bool,
+        /// The tokens the gateway set aside for this call, deleted once its
+        /// row is in the ledger. Absent where no cap applies, and from an older
+        /// runtime, whose reservations lapse by themselves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reservation: Option<uuid::Uuid>,
     },
     /// Generation finished; the reply is complete, and this is what it cost.
     Done {
@@ -335,16 +340,22 @@ pub enum ExecuteEvent {
         held: Option<String>,
         /// Whether what stopped it is something somebody will answer.
         ///
-        /// A hold that ends a turn ordinarily *latches* the session: a spend cap
-        /// or an operator's stop is meant to need a person to lift it, and a
-        /// session that answered the next message as though nothing happened
-        /// would be a kill switch that silently did not take. An approval is the
+        /// A stop that ends a turn *latches* the session: an operator's stop
+        /// is meant to need a person to lift it, and a session that answered
+        /// the next message as though nothing happened would be a kill switch
+        /// that silently did not take. An approval is the
         /// opposite -- answering it is what resumes the turn, and latching would
         /// leave the conversation stopped after the yes.
         ///
         /// False from an older runtime, which is the latching behavior it had.
         #[serde(default)]
         awaiting_approval: bool,
+        /// Whether `held` is a suspension, which lifts by itself: a daily token
+        /// cap refused the next model call. The turn is kept and carries on
+        /// when the hold lifts, and the session is not latched. False from an
+        /// older runtime.
+        #[serde(default)]
+        suspended: bool,
         /// What this turn's replies that called a tool were signed with, for
         /// the turns after it. Empty from an older runtime.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,6 +371,9 @@ pub enum ExecuteEvent {
         /// the work the stop existed to prevent as soon as the hold is lifted.
         #[serde(default)]
         held: Option<String>,
+        /// As on `Done`: `held` lifts by itself, so the session is not latched.
+        #[serde(default)]
+        suspended: bool,
         /// Whether a retry would only fail the same way, spending again on
         /// every model call made before it did.
         ///
@@ -445,6 +459,7 @@ mod refusal_wire {
         let sent = ExecuteEvent::Failed {
             message: "declined".into(),
             held: None,
+            suspended: false,
             terminal: true,
             refusal: Some(Refusal {
                 reason: "declined".into(),

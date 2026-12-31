@@ -211,9 +211,7 @@ different questions.
 to carry cancels and steers, so the hold rides that tick: a stop sets the same
 flag a person pressing stop sets, and the provider connection closes. This is
 what makes the switch worth having. A round boundary can be a whole completion
-away, and every token until then is spend past a cap that has already tripped --
-which is an arithmetic problem rather than a security one, and applies to a
-perfectly well-behaved guest.
+away, and every token until then is spent on work somebody has stopped.
 
 **The guest stops at its round boundary.** The gateway's trailer tells it the
 turn was cut and why, and it returns at the next boundary keeping what it wrote.
@@ -228,7 +226,7 @@ and cutting it mid-token is how a resumable turn becomes a broken one.
 
 The gateway's check fails open, like everything else it cannot look up: a
 database it cannot reach stops nothing rather than stopping everything. That is
-the wrong way round for a spend cap and the right way round for an outage. What
+the wrong way round for a kill switch and the right way round for an outage. What
 it misses, the turn-preparation check catches on the next turn -- unless the
 hold is gone by then, which is why a cut turn latches its own session rather
 than leaving that to the turn after it.
@@ -418,6 +416,29 @@ once there are endpoints to tag and one can see whether they sort into groups or
 each want their own answer; invented beforehand it is a taxonomy fitted to
 nothing.
 
+## Daily token caps take inhibitors
+
+A workspace's or an agent's daily token cap ([usage.md](usage.md#daily-caps)) is
+a machine holder. The gateway takes the hold when a model call finds the cap
+reached, and the API takes it when a turn about to start does. Its reason names
+the cap, the figure and the midnight it lifts at. `token_cap_holds` records
+which rows in `inhibitors` are caps' own, so lifting one deletes that row alone
+and every other hold on the same work stays.
+
+It is a suspension. The turn keeps what it wrote and parks, the session is not
+latched, and the turn carries on when the hold lifts. A stop would have left
+every conversation that met the cap waiting for a person to restart it each
+morning. `suspended` on the turn's result is what tells the two apart, as
+`awaiting_approval` does for an approval.
+
+A loop in the API lifts the hold, every few seconds, once the cap is no longer
+reached: the day is over, the cap was raised or removed, or calls in flight cost
+less than was set aside for them. Nobody is watching when it does, so it can
+lift between a turn being refused and being parked. The loop deletes the hold
+first and looks for parked turns second; a turn parks first and looks for its
+hold second, and gives itself back where there is none. One of the two always
+sees the other.
+
 ## Rate limits take inhibitors
 
 Everything above is a switch: somebody decides to stop something. What is
@@ -456,7 +477,7 @@ empties mid-stream uses machinery that exists. Note the turn token names a
 workspace and a session but no agent, so a per-agent bucket resolves the agent
 from the session the way the mid-flight check already does.
 
-**An exhausted bucket takes an inhibitor.** It is a machine holder with a reason
+**An exhausted bucket takes an inhibitor**, as a daily cap does. It is a machine holder with a reason
 -- "token bucket empty: 2.1M tokens in the last hour" -- and everything below it
 is already built: the join, the latch, the panel, the release. That also answers
 what a machine-held inhibitor looks like, which was an open question.
@@ -509,6 +530,3 @@ people actually want gated. Built in that order; see
   but a bucket has two numbers rather than one and the cascade takes scalars.
 - Whether a suspended turn can be stopped by timeout, or waits indefinitely.
   Waiting is the honest default and costs nothing while input is unblocked.
-- What an inhibitor costs to display when it is held by a machine rather than a
-  person -- a spend cap tripping wants to say which cap and at what figure, and
-  that is the holder's to supply.

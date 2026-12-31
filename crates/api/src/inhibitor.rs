@@ -20,9 +20,9 @@ pub struct Held {
 /// Who holds a hold, from what took it.
 ///
 /// `held_by` is a user's id or a machine's name, so it is read here rather than
-/// shown: a user by the rules every actor is named by (`api::actor`), the two
+/// shown: a user by the rules every actor is named by (`api::actor`), the
 /// holds the platform takes for itself in words, and any other machine name as
-/// it was given -- a spend cap's credential is named by whoever set it up.
+/// it was given.
 pub fn holder(held_by: &str, users: &HashMap<Uuid, Actor>) -> Actor {
     if let Ok(id) = held_by.parse::<Uuid>() {
         return users.get(&id).cloned().unwrap_or_default();
@@ -30,6 +30,7 @@ pub fn holder(held_by: &str, users: &HashMap<Uuid, Actor>) -> Actor {
     let name = match held_by {
         crate::gated::GATE_HOLDER => "a rule that needs approval",
         crate::wake::SLEEP_HOLDER => "the agent, asleep",
+        outturn_core::caps::HOLDER => "a daily token cap",
         other => other,
     };
     Actor::System {

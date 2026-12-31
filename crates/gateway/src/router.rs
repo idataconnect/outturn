@@ -6,6 +6,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use futures::StreamExt;
 
 use outturn_core::auth::{self, SessionClaims, TokenValidator};
+use outturn_core::caps;
 
 use super::breaker;
 use super::egress;
@@ -159,12 +160,12 @@ impl GatewayState {
     ///
     /// The other half of the kill switch. The guest checks at its round
     /// boundary, which is where a turn stops tidily -- but a boundary can be a
-    /// whole completion away, and every token until then is spend past a cap
-    /// that has already tripped. This cuts the stream instead.
+    /// whole completion away, and every token until then is spent on work
+    /// somebody has stopped. This cuts the stream instead.
     ///
     /// Fail-open, like every other thing the gateway cannot look up: a database
     /// it cannot reach stops nothing rather than stopping everything. That is
-    /// the wrong way round for a spend cap and the right way round for an
+    /// the wrong way round for a kill switch and the right way round for an
     /// outage, and the turn-preparation check catches what this misses on the
     /// very next turn.
     async fn held_for(&self, workspace_id: uuid::Uuid, session_id: uuid::Uuid) -> Option<String> {
@@ -197,6 +198,54 @@ impl GatewayState {
             return None;
         }
         Some(decision.why())
+    }
+
+    /// Sets tokens aside for a model call, or says which daily cap refuses it.
+    ///
+    /// `Ok(None)` where no cap applies, and where the database cannot be asked:
+    /// a running turn carries on, as it does for every other hold, and the log
+    /// says at error that spending is not being checked.
+    async fn admit(
+        &self,
+        claims: &SessionClaims,
+        traffic: &str,
+        request: &ChatCompletionRequest,
+    ) -> Result<Option<Reservation>, String> {
+        let Some(pool) = &self.health else {
+            return Ok(None);
+        };
+        let asked = tokio::time::timeout(
+            CAP_CHECK_TIMEOUT,
+            caps::admit(
+                pool,
+                claims.workspace_id,
+                claims.subject,
+                traffic,
+                caps::Estimate::of(request),
+                Timestamp::now(),
+            ),
+        )
+        .await;
+        let why = match asked {
+            Ok(Ok(caps::Admission::Uncapped)) => return Ok(None),
+            Ok(Ok(caps::Admission::Reserved(id))) => {
+                return Ok(Some(Reservation::keep(
+                    pool.clone(),
+                    claims.workspace_id,
+                    id,
+                )));
+            }
+            Ok(Ok(caps::Admission::Held(why))) => return Err(why),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the database did not answer in time".to_string(),
+        };
+        tracing::error!(
+            workspace_id = %claims.workspace_id,
+            session_id = %claims.subject,
+            error = %why,
+            "daily token caps are not being checked; the call goes ahead"
+        );
+        Ok(None)
     }
 
     /// Anything the user has said since this turn began.
@@ -557,6 +606,69 @@ impl GatewayState {
     }
 }
 
+/// How long a model call waits to learn whether a cap allows it, before going
+/// ahead unchecked.
+const CAP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tokens set aside for a call in flight, renewed for as long as this is held.
+///
+/// Dropped without `release`, the renewing stops and the row is left for the
+/// API to delete once the call's ledger row is written, or to expire where that
+/// never happens.
+struct Reservation {
+    pool: sqlx::PgPool,
+    workspace: uuid::Uuid,
+    id: uuid::Uuid,
+    renewing: tokio::task::AbortHandle,
+}
+
+impl Reservation {
+    fn keep(pool: sqlx::PgPool, workspace: uuid::Uuid, id: uuid::Uuid) -> Self {
+        let renewing = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(caps::RENEW_EVERY).await;
+                    if let Err(e) = caps::renew(&pool, id, Timestamp::now()).await {
+                        tracing::warn!(error = %e, "could not renew a call's token reservation");
+                    }
+                }
+            })
+            .abort_handle()
+        };
+        Self {
+            pool,
+            workspace,
+            id,
+            renewing,
+        }
+    }
+
+    /// Gives the tokens back at once: no provider answered, so no ledger row
+    /// will be written for this call.
+    async fn release(self) {
+        if let Err(e) = caps::settle(&self.pool, self.workspace, self.id).await {
+            tracing::warn!(error = %e, "could not release a call's token reservation");
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.renewing.abort();
+    }
+}
+
+/// Names a call's reservation on its response.
+fn naming_reservation(mut response: Response, reservation: Option<uuid::Uuid>) -> Response {
+    if let Some(value) =
+        reservation.and_then(|id| axum::http::HeaderValue::from_str(&id.to_string()).ok())
+    {
+        response.headers_mut().insert(RESERVATION_HEADER, value);
+    }
+    response
+}
+
 /// The circuit a model's existence at an endpoint is kept under: the endpoint
 /// and the model together, so a retired model takes only its own route out.
 fn model_circuit(provider: &Arc<dyn LlmProvider>, model: &str) -> String {
@@ -789,6 +901,15 @@ async fn chat_completions(
     let mut last_error = None;
     let traffic = traffic_type(&headers);
 
+    let reservation = match state.admit(&claims, &traffic, &request).await {
+        Ok(reservation) => reservation,
+        Err(why) => {
+            return Ok(
+                (StatusCode::TOO_MANY_REQUESTS, [(FAILURE_HEADER, HELD)], why).into_response(),
+            );
+        }
+    };
+
     let mut passed = Passed::default();
     let (attempts, turned_away) = state
         .attempts(claims.workspace_id, &traffic, turn_began(&headers))
@@ -827,7 +948,7 @@ async fn chat_completions(
                 // The same two the streamed path sets. A caller that does not
                 // stream still has to write a ledger row, and it cannot name
                 // the endpoint it reached or who paid for it from the body.
-                return Ok((
+                let response = (
                     [
                         (
                             axum::http::HeaderName::from_static("x-outturn-provider"),
@@ -840,7 +961,8 @@ async fn chat_completions(
                     ],
                     Json(response),
                 )
-                    .into_response());
+                    .into_response();
+                return Ok(naming_reservation(response, reservation.map(|r| r.id)));
             }
             Err(e) => {
                 let e = state.with_policy_hint(&provider.endpoint(), e);
@@ -879,6 +1001,9 @@ async fn chat_completions(
         }
     }
 
+    if let Some(reservation) = reservation {
+        reservation.release().await;
+    }
     // The same sentence the streaming route gives, for the same reader.
     let msg = unanswered(&passed, last_error.as_ref(), &traffic);
     Err((StatusCode::BAD_GATEWAY, msg))
@@ -922,6 +1047,26 @@ async fn chat_completions_stream(
     };
 
     let traffic = traffic_type(&headers);
+
+    // Before the messages below are taken: a refused call delivers none, and
+    // they are left for the turn to be handed when it carries on.
+    //
+    // Answered as a stream whose only line says the turn is held, rather than
+    // as a failure: nothing went wrong, and the turn ends at this boundary
+    // with what it has written so far.
+    let reservation = match state.admit(&claims, &traffic, &request).await {
+        Ok(reservation) => reservation,
+        Err(why) => {
+            let line = serde_json::json!({
+                "outturn": { "cancelled": true, "held": why, "suspended": true }
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                format!("{line}\n"),
+            )
+                .into_response();
+        }
+    };
 
     // Taken before the call rather than after, so a long generation does not
     // hold a steering message for its whole duration. Anything arriving during
@@ -1071,6 +1216,9 @@ async fn chat_completions_stream(
                 held_until_said(provider.chat_completion_stream(&request).await?).await
             } => called,
             _ = stopped(&stop_rx) => {
+                if let Some(reservation) = reservation {
+                    reservation.release().await;
+                }
                 let stop = stop_rx.borrow().clone();
                 let line = trailer(pending, stop);
                 let body = futures::stream::iter(line.map(Ok::<_, std::io::Error>));
@@ -1116,9 +1264,17 @@ async fn chat_completions_stream(
                     trailer(pending, stop).map(Ok)
                 })
                 .filter_map(std::future::ready);
-                let body = body.chain(tail);
+                // The reservation is held by the body, so it is renewed until
+                // the last of the reply is sent or nobody is reading it.
+                let reserved = reservation.as_ref().map(|r| r.id);
+                let body = body.chain(tail).inspect(move |_| {
+                    let _ = &reservation;
+                });
 
-                return respond(provider.endpoint(), axum::body::Body::from_stream(body));
+                return naming_reservation(
+                    respond(provider.endpoint(), axum::body::Body::from_stream(body)),
+                    reserved,
+                );
             }
             Err(e) => {
                 let e = state.with_policy_hint(&provider.endpoint(), e);
@@ -1150,6 +1306,10 @@ async fn chat_completions_stream(
                 continue;
             }
         }
+    }
+
+    if let Some(reservation) = reservation {
+        reservation.release().await;
     }
 
     // Says which failure ended it rather than only that one did. "no provider
@@ -1225,7 +1385,9 @@ fn sentence(message: &str) -> String {
     out
 }
 
-use outturn_core::protocol::{FAILURE_HEADER, MALFORMED_REPLY, TRAFFIC_HEADER};
+use outturn_core::protocol::{
+    FAILURE_HEADER, HELD, MALFORMED_REPLY, RESERVATION_HEADER, TRAFFIC_HEADER,
+};
 
 pub fn routes(state: Arc<GatewayState>) -> Router {
     Router::new()

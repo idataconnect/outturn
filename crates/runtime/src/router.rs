@@ -159,6 +159,7 @@ pub fn sinks_for(tx: &tokio::sync::mpsc::UnboundedSender<ExecuteEvent>) -> Sinks
                 service_tier: call.service_tier.clone(),
                 partial: call.partial,
                 estimated: call.estimated,
+                reservation: call.reservation,
             });
         })
     };

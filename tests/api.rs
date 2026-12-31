@@ -714,6 +714,8 @@ mod approvals;
 mod auth;
 #[path = "api/auto_approval.rs"]
 mod auto_approval;
+#[path = "api/caps.rs"]
+mod caps;
 #[path = "api/credentials.rs"]
 mod credentials;
 #[path = "api/egress.rs"]

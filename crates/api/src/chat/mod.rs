@@ -164,6 +164,10 @@ pub struct History {
     /// `wake::asleep`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<serde_json::Value>,
+    /// What a daily token cap's hold says, where a turn in this conversation is
+    /// parked under one: which cap was reached, and when it lifts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped: Option<String>,
 }
 
 /// How a message reaches a turn that is already running.

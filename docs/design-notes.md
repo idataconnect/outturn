@@ -158,8 +158,8 @@ the upstream connection and is the only thing a provider understands as "never
 mind"; the guest hears about it through `limits.cancelled` and returns at its
 next round boundary, keeping whatever it had written.
 
-Stopping work for a reason other than somebody clicking stop -- a spend cap, an
-operator, a turn waiting on an approval -- is in
+Stopping work for a reason other than somebody clicking stop -- a daily
+token cap, an operator, a turn waiting on an approval -- is in
 [docs/inhibitors.md](inhibitors.md). Zero or more holds, each contributing
 `suspended` or `stopped`, with the strongest winning and the verdict derived
 rather than stored. Stopping is built: the strength and verdict model,

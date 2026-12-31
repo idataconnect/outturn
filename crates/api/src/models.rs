@@ -1160,6 +1160,7 @@ pub async fn test_call(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("operator")
         .to_string();
+    let reservation = outturn_core::protocol::reservation_in(response.headers());
     let status = response.status();
     let body = match response.text().await {
         Ok(body) => body,
@@ -1179,7 +1180,15 @@ pub async fn test_call(
             ))));
         }
     };
-    record_test_call(&state, &traffic, endpoint.as_deref(), &paid_by, &parsed).await;
+    record_test_call(
+        &state,
+        &traffic,
+        endpoint.as_deref(),
+        &paid_by,
+        &parsed,
+        reservation,
+    )
+    .await;
     let Some(reply) = parsed["choices"][0]["message"]["content"].as_str() else {
         return Ok(Json(failed("the answer held no reply".into())));
     };
@@ -1203,11 +1212,12 @@ async fn record_test_call(
     endpoint: Option<&str>,
     paid_by: &str,
     parsed: &serde_json::Value,
+    reservation: Option<Uuid>,
 ) {
     let usage = &parsed["usage"];
     let count = |field: &str| usage[field].as_i64().unwrap_or(0) as i32;
     let store = crate::usage::PostgresUsageStore::new(state.pool.clone());
-    if let Err(e) = crate::usage::UsageStore::record(
+    let recorded = crate::usage::UsageStore::record(
         &store,
         crate::usage::RecordUsage {
             workspace_id: PLATFORM_WORKSPACE,
@@ -1237,10 +1247,11 @@ async fn record_test_call(
             service_tier: None,
         },
     )
-    .await
-    {
+    .await;
+    match recorded {
+        Ok(()) => crate::usage::settle(&state.pool, PLATFORM_WORKSPACE, reservation).await,
         // Loud, like every other ledger write: the bill is wrong without it.
-        tracing::error!(error = %e, "could not record a test call's usage");
+        Err(e) => tracing::error!(error = %e, "could not record a test call's usage"),
     }
 }
 

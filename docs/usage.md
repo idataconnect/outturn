@@ -129,6 +129,48 @@ tokens the provider will bill for, counted by us rather than by them, and
 never mistaken for a measurement. `unknown` is a call that finished and
 reported nothing, whose zeros mean "not measured" rather than "free".
 
+## Daily caps
+
+A deployment can cap the tokens a workspace may use in a day, and the tokens
+one agent may use. Both are settings and both are off by default:
+`workspace_daily_tokens`, set by the operator unless handed to workspaces, and
+`agent_daily_tokens`, set at any level ([settings.md](settings.md)). They apply
+independently, so work goes ahead only while it is under both. The code is
+`crates/core/src/caps.rs`.
+
+- **A day is UTC**, midnight to midnight, whatever zone anybody is in.
+- **What counts** is input, output and cache writes. Cache reads are left out:
+  on a long conversation they are most of the tokens and a fraction of the
+  cost. Everything in the ledger counts, including naming and summarizing.
+- **A call in flight is counted by an estimate.** The gateway sets tokens aside
+  in `token_reservations` before it asks a provider: four characters to a
+  token, less what the conversation's last call had cached, plus up to 2,048
+  for the answer. The API deletes the reservation once the call's ledger row is
+  written, so a call is briefly counted twice and never not at all. The gateway
+  renews a reservation while its call runs, and one that is not renewed for two
+  minutes stops counting -- which is how long a lost pod can hold tokens back.
+- **A call is allowed while the total is under the cap**, whether or not its own
+  estimate would fit. So each turn can take the total past the cap by the one
+  call it has in flight and no more, and a cap smaller than a single call still
+  allows one.
+
+A cap that is reached takes an inhibitor, not an error
+([inhibitors.md](inhibitors.md)). It is a suspension: calls already streaming
+finish, the turn stops at its next model call keeping what it wrote, and it
+carries on by itself when the hold lifts. The hold says which cap was reached,
+the figure, and when it lifts. It covers the workspace or the agent, whichever
+cap it was, and it lifts at midnight UTC, or within a few seconds of the cap
+being raised above what has been used or removed.
+
+Releasing such a hold by hand does not get round the cap: the next call takes it
+again. Raise the cap instead.
+
+A gateway that cannot reach the database lets the call go ahead, and logs at
+error that daily token caps are not being checked.
+
+Tokens are not prices, and a cap in tokens is a crude proxy for one in money.
+There is no cap per turn beyond `max_tool_rounds`, and no rate limit.
+
 ## The summary
 
 `GET /v1/usage/summary`, needing `usage:read`. What the dashboard reads.

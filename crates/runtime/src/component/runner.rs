@@ -22,6 +22,8 @@ pub struct Finished {
     pub cost: TurnCost,
     /// Why a hold ended it, where one did.
     pub held: Option<String>,
+    /// Whether that hold lifts by itself. See `ExecuteEvent::Done`.
+    pub suspended: bool,
     /// Whether what stopped it is a question somebody will answer, and so
     /// whether the session should latch. See `ExecuteEvent::Done`.
     pub awaiting_approval: bool,
@@ -202,6 +204,7 @@ impl AgentRunner {
         let host = AgentHost {
             cancelled: false,
             held: None,
+            suspended: false,
             awaiting_approval: false,
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
@@ -457,6 +460,7 @@ impl AgentRunner {
                 return Err(HeldError {
                     malformed_reply: store.data().malformed_reply,
                     refused: store.data().refused.clone(),
+                    suspended: store.data().suspended,
                     ..HeldError::new(
                         store.data().held.clone(),
                         // As the guest said it: the guest is passing on
@@ -466,7 +470,12 @@ impl AgentRunner {
                     )
                 });
             }
-            Err(e) => return Err(HeldError::new(store.data().held.clone(), e.into())),
+            Err(e) => {
+                return Err(HeldError {
+                    suspended: store.data().suspended,
+                    ..HeldError::new(store.data().held.clone(), e.into())
+                });
+            }
         };
 
         // Read back from the host rather than returned by the guest: the
@@ -490,6 +499,7 @@ impl AgentRunner {
             reply,
             cost,
             held: host.held.clone(),
+            suspended: host.suspended,
             awaiting_approval: host.awaiting_approval,
             // Only this turn's: what the API handed in is already stored.
             signed: host

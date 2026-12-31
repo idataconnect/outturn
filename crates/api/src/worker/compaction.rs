@@ -441,6 +441,8 @@ impl Worker {
             .unwrap_or("operator")
             .to_string();
 
+        let reservation = outturn_core::protocol::reservation_in(response.headers());
+
         let completion: ChatCompletionResponse = match response.json().await {
             Ok(c) => c,
             Err(e) => {
@@ -549,7 +551,7 @@ impl Worker {
             .await
             .ok()
             .and_then(|s| s.account);
-        if let Err(e) = self
+        let recorded = self
             .usage
             .record(crate::usage::RecordUsage {
                 workspace_id,
@@ -595,16 +597,17 @@ impl Worker {
                 provider_usage,
                 service_tier: None,
             })
-            .await
-        {
+            .await;
+        match recorded {
+            Ok(()) => crate::usage::settle(&self.pool, workspace_id, reservation).await,
             // Loud, like the turn path: a ledger write that fails means the
             // bill is wrong.
-            tracing::error!(
+            Err(e) => tracing::error!(
                 workspace_id = %workspace_id,
                 session_id = %session_id,
                 error = %e,
                 "could not record the summary's usage"
-            );
+            ),
         }
 
         tracing::info!(

@@ -185,9 +185,18 @@ impl PostgresChatStore {
             None => None,
         };
 
+        // And whether a daily token cap is what it waits on.
+        let capped = match workspace_id {
+            Some(workspace_id) => outturn_core::caps::holding(&self.pool, workspace_id, session_id)
+                .await
+                .map_err(internal)?,
+            None => None,
+        };
+
         Ok(History {
             awaiting,
             asleep,
+            capped,
             messages: rows
                 .iter()
                 .map(|row| {

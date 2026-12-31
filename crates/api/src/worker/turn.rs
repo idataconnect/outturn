@@ -52,6 +52,9 @@ pub(crate) struct TurnOutcome {
     /// stopped is part of the conversation, and `replies_to` means the resumed
     /// turn takes that reply back rather than orphaning it.
     pub(crate) awaiting_approval: bool,
+    /// Why this turn is being kept until a hold lifts by itself, where a daily
+    /// token cap refused its next model call. Kept as an approval's is.
+    paused: Option<String>,
     content: String,
     /// Tool calls the agent made, in order, each with the model's own label.
     tools: Vec<serde_json::Value>,
@@ -336,8 +339,8 @@ impl Worker {
         // a queue -- the person who triggered a hold is usually the person who can
         // lift it, and sending them elsewhere to do it loses the thread.
         //
-        // Absent when the hold is anything else: a spend cap and an operator's
-        // stop are held the same way and neither is answerable here.
+        // Absent when the hold is anything else: a daily token cap and an operator's
+        // stop are holds too and neither is answerable here.
         let pending = self
             .actions
             .approval_on_session(payload.workspace_id, payload.session_id)
@@ -678,6 +681,7 @@ impl Worker {
                         service_tier,
                         partial,
                         estimated,
+                        reservation,
                     }) => {
                         // Written the moment the call is known to have cost
                         // something, not when the turn ends: a turn that fails
@@ -695,7 +699,7 @@ impl Worker {
                                 found
                             }
                         };
-                        if let Err(e) = self
+                        let recorded = self
                             .usage
                             .record(crate::usage::RecordUsage {
                                 workspace_id: payload.workspace_id,
@@ -738,16 +742,20 @@ impl Worker {
                                 provider_usage,
                                 service_tier,
                             })
-                            .await
-                        {
+                            .await;
+                        match recorded {
+                            Ok(()) => {
+                                crate::usage::settle(&self.pool, payload.workspace_id, reservation)
+                                    .await
+                            }
                             // A ledger write that fails is an operator's
                             // problem, and loud: the bill is wrong.
-                            tracing::error!(
+                            Err(e) => tracing::error!(
                                 job_id = %job_id,
                                 workspace_id = %payload.workspace_id,
                                 error = %e,
                                 "could not record usage"
-                            );
+                            ),
                         }
                     }
                     Ok(ExecuteEvent::Done {
@@ -761,6 +769,7 @@ impl Worker {
                         model,
                         held,
                         awaiting_approval,
+                        suspended,
                         signed,
                     }) => {
                         // Latched here, where generation actually stopped,
@@ -776,8 +785,12 @@ impl Worker {
                         // leave the conversation stopped after the yes -- with
                         // the hold released, the turn resumed, and the session
                         // refusing to run it.
+                        //
+                        // Nor is one a daily token cap paused, whose hold lifts
+                        // by itself: the turn is parked and carries on then.
                         if let Some(reason) = &held
                             && !awaiting_approval
+                            && !suspended
                         {
                             // Fails the turn rather than logging and carrying
                             // on, which is what the latch at preparation does
@@ -801,6 +814,7 @@ impl Worker {
 
                         return Ok(TurnOutcome {
                             awaiting_approval,
+                            paused: held.filter(|_| suspended),
                             content,
                             tools,
                             connections,
@@ -823,6 +837,7 @@ impl Worker {
                     Ok(ExecuteEvent::Failed {
                         message,
                         held,
+                        suspended,
                         terminal,
                         refusal,
                     }) => {
@@ -831,7 +846,12 @@ impl Worker {
                         // because the bail is what retries it -- and a retry
                         // that finds the hold released would run the work the
                         // hold existed to prevent.
-                        if let Some(reason) = &held {
+                        //
+                        // A suspension latches nothing: the retry finds its
+                        // hold and is parked, or finds it lifted and runs.
+                        if let Some(reason) = &held
+                            && !suspended
+                        {
                             self.chat
                                 .stop_session(payload.session_id, reason)
                                 .await
@@ -1041,6 +1061,38 @@ impl Worker {
         }
     }
 
+    /// Gives a turn just parked back to the queue where nothing holds it.
+    ///
+    /// A cap's hold is lifted by a loop, not by somebody reading the
+    /// conversation, so it can be lifted between a turn being refused and being
+    /// parked. Whoever lifts a hold deletes it first and looks for parked turns
+    /// second, so either they find this one or this finds no hold.
+    pub(crate) async fn resume_if_free(&self, payload: &ChatTurnPayload) {
+        let resumed = async {
+            let holds = self
+                .inhibitors
+                .covering(payload.workspace_id, payload.agent_id, payload.session_id)
+                .await?;
+            if holds.is_empty() {
+                jobs::resume_parked(
+                    &self.pool,
+                    payload.workspace_id,
+                    None,
+                    Some(payload.session_id),
+                )
+                .await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = resumed.await {
+            tracing::warn!(
+                session_id = %payload.session_id,
+                error = %e,
+                "could not check whether a parked turn is still held"
+            );
+        }
+    }
+
     /// Everything a turn needs before it can run.
     ///
     /// All of it touches the database -- the agent, the transcript, the egress
@@ -1074,6 +1126,24 @@ impl Worker {
             .map_err(|e| anyhow::anyhow!("absorbed: {e}"))?
         {
             return Ok(Prepared::Nothing);
+        }
+
+        // A cap the last call reached has taken no hold yet, because nothing
+        // has asked for another. Not fatal: the gateway asks again before
+        // every call this turn makes.
+        if let Err(e) = outturn_core::caps::enforce(
+            &self.pool,
+            payload.workspace_id,
+            payload.agent_id,
+            Timestamp::now(),
+        )
+        .await
+        {
+            tracing::error!(
+                workspace_id = %payload.workspace_id,
+                error = %e,
+                "could not check the daily token caps for a turn"
+            );
         }
 
         // Before anything is read or written for this turn. A hold that
@@ -1754,7 +1824,21 @@ impl Worker {
                 Err(jobs::JobError::NotFound) => return Err(LeaseLost.into()),
                 Err(other) => return Err(other.into()),
             }
-        } else if reply.awaiting_approval {
+        } else if reply.awaiting_approval || reply.paused.is_some() {
+            // What a paused reply took mid-turn is offered to the attempt that
+            // carries on, as it is to a retry in `prepare_turn`: the last of it
+            // may have been handed over on the call before the refused one, and
+            // reached no model.
+            if reply.paused.is_some() {
+                sqlx::query(
+                    "update agent_messages set absorbed_by = null \
+                     where absorbed_by = $1 and session_id = $2",
+                )
+                .bind(reply_id)
+                .bind(payload.session_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             match jobs::park_on(&mut *tx, job_id, lease_token).await? {
                 jobs::Parked::Parked => parked = true,
                 // The lease lapsed and another pod holds this turn. Its
@@ -1763,7 +1847,7 @@ impl Worker {
                 jobs::Parked::NotHeld => {
                     tracing::warn!(
                         job_id = %job_id,
-                        "a turn waiting on an approval no longer holds its lease"
+                        "a turn waiting on a hold no longer holds its lease"
                     );
                     return Err(LeaseLost.into());
                 }
@@ -1789,7 +1873,8 @@ impl Worker {
             tracing::info!(
                 job_id = %job_id,
                 session_id = %payload.session_id,
-                "a turn is waiting on an approval and was kept"
+                reason = reply.paused.as_deref().unwrap_or("an approval"),
+                "a turn is waiting on a hold and was kept"
             );
             // And the reader is told, which nothing else does from here:
             // `announce_hold` fires when a turn is *refused* at preparation,
@@ -1802,8 +1887,15 @@ impl Worker {
             // are words from inside this platform; whoever is watching is a
             // person who asked for something and is being told why it
             // stopped.
-            self.announce_hold(&payload, "Paused: this needs somebody to approve it", true)
-                .await;
+            let why = reply
+                .paused
+                .as_deref()
+                .filter(|_| !reply.awaiting_approval)
+                .unwrap_or("Paused: this needs somebody to approve it");
+            self.announce_hold(&payload, why, true).await;
+            if reply.paused.is_some() {
+                self.resume_if_free(&payload).await;
+            }
         } else if stopped && reply.awaiting_approval {
             // Stopped after raising an approval, which is still open and can
             // now be answered. A card or an inbox read while the turn ran shows

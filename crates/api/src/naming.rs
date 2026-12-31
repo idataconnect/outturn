@@ -278,6 +278,16 @@ async fn run_one(
         .send()
         .await?;
     let status = response.status();
+    // Over a daily token cap. Not a failure and not worth trying again for a
+    // title; the next turn asks for one if there still is none.
+    if response
+        .headers()
+        .get(outturn_core::protocol::FAILURE_HEADER)
+        .is_some_and(|v| v == outturn_core::protocol::HELD)
+    {
+        tracing::info!(%session_id, "a daily token cap is reached; the session stays unnamed");
+        return Ok(());
+    }
     if !status.is_success() {
         let detail = response.text().await.unwrap_or_default();
         return Err(outturn_core::protocol::gateway_failure(status, &detail));
@@ -297,6 +307,8 @@ async fn run_one(
         .unwrap_or("operator")
         .to_string();
 
+    let reservation = outturn_core::protocol::reservation_in(response.headers());
+
     let completion: ChatCompletionResponse = response.json().await?;
 
     // Naming a session is a model call the user did not ask for and is billed
@@ -309,7 +321,7 @@ async fn run_one(
         .and_then(|u| serde_json::to_value(u).ok());
     let counted = completion.usage.as_ref();
     let usage_store = crate::usage::PostgresUsageStore::new(pool.clone());
-    if let Err(e) = crate::usage::UsageStore::record(
+    let recorded = crate::usage::UsageStore::record(
         &usage_store,
         crate::usage::RecordUsage {
             workspace_id: job.workspace_id,
@@ -355,15 +367,16 @@ async fn run_one(
             service_tier: None,
         },
     )
-    .await
-    {
+    .await;
+    match recorded {
+        Ok(()) => crate::usage::settle(pool, job.workspace_id, reservation).await,
         // Loud, like every other ledger write: the bill is wrong without it.
-        tracing::error!(
+        Err(e) => tracing::error!(
             workspace_id = %job.workspace_id,
             session_id = %session_id,
             error = %e,
             "could not record the session naming's usage"
-        );
+        ),
     }
 
     let raw = completion

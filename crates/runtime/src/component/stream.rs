@@ -81,6 +81,8 @@ pub(super) async fn stream_completion(
     let mut served = Served {
         cancelled: false,
         held: None,
+        suspended: false,
+        reservation: outturn_core::protocol::reservation_in(response.headers()),
         endpoint: header("x-outturn-provider"),
         paid_by: header("x-outturn-paid-by"),
         model: None,
@@ -232,6 +234,9 @@ pub(super) async fn stream_completion(
                         tracing::info!(reason = %reason, "a hold cut this turn's stream");
                     }
                     served.held = Some(reason.to_string());
+                }
+                if outturn["suspended"].as_bool() == Some(true) {
+                    served.suspended = true;
                 }
                 continue;
             }
@@ -404,6 +409,10 @@ pub(super) struct Served {
     /// matters afterwards: "you stopped this" and "the workspace was stopped"
     /// are different things to tell whoever reads the transcript.
     pub(super) held: Option<String>,
+    /// Whether that hold lifts by itself, and the turn is kept until it does.
+    pub(super) suspended: bool,
+    /// The tokens the gateway set aside for this call, where a cap applies.
+    pub(super) reservation: Option<uuid::Uuid>,
     pub(super) endpoint: Option<String>,
     pub(super) model: Option<String>,
     pub(super) paid_by: Option<String>,

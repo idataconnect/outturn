@@ -1,0 +1,841 @@
+//! Daily token caps, from the setting to the held conversation: what is
+//! counted, how far concurrent turns can go past a cap, what a lost call
+//! leaves behind, and what lifting a cap's hold does and does not lift. The
+//! gateway here is the real one over a scripted provider. See docs/usage.md.
+
+use super::*;
+use outturn::caps::{self, Admission, Estimate};
+use outturn::gateway::llm::provider::{LlmProvider, Provider, ProviderError};
+use outturn::inhibitor::{
+    InhibitorStore as _, PostgresInhibitorStore, Scope, Strength, TakeInhibitor,
+};
+use outturn::time::{SignedDuration, Timestamp};
+
+/// A class of traffic with no chain, so the gateway asks the provider the test
+/// gave it.
+const TRAFFIC: &str = "caps-test";
+
+/// A workspace with an admin, the platform's operator, and an agent.
+struct Space {
+    acme: Uuid,
+    admin: String,
+    root: String,
+    agent: Uuid,
+}
+
+fn id_in(body: &str) -> Uuid {
+    serde_json::from_str::<Value>(body).expect("json")["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no id: {body}"))
+        .parse()
+        .expect("uuid")
+}
+
+async fn a_space(h: &Harness) -> Space {
+    let acme = h.make_workspace("Acme", "acme").await;
+    let admin = h
+        .login_as("admin@acme.example", None, Some((acme, "admin")))
+        .await;
+    let root = h
+        .login_as(
+            "root@example.com",
+            Some(Role::SystemAdmin),
+            Some((acme, "admin")),
+        )
+        .await;
+    let (_, body) = h
+        .post("/v1/agents", Some(&admin), r#"{"name":"A","slug":"a"}"#)
+        .await;
+    Space {
+        acme,
+        admin,
+        root,
+        agent: id_in(&body),
+    }
+}
+
+async fn a_session(h: &Harness, s: &Space, agent: Uuid) -> Uuid {
+    let (status, body) = h
+        .post(
+            "/v1/agent-sessions",
+            Some(&s.admin),
+            &serde_json::json!({ "agent_id": agent, "title": "Named" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    id_in(&body)
+}
+
+async fn put(h: &Harness, uri: &str, token: &str, value: Value) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "value": value }).to_string(),
+        ))
+        .expect("request");
+    h.send(req).await.0
+}
+
+/// Sets the workspace's cap, as the operator.
+async fn cap_workspace(h: &Harness, s: &Space, tokens: u64) {
+    let status = put(
+        h,
+        &format!("/v1/workspaces/{}/settings/workspace_daily_tokens", s.acme),
+        &s.root,
+        tokens.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Writes a finished call's ledger row, as the API does when one is reported.
+async fn spend(pool: &PgPool, s: &Space, agent: Uuid, session: Uuid, tokens: [i32; 4]) {
+    let [prompt, completion, cache_read, cache_write] = tokens;
+    outturn::api::usage::UsageStore::record(
+        &outturn::api::usage::PostgresUsageStore::new(pool.clone()),
+        outturn::api::usage::RecordUsage {
+            workspace_id: s.acme,
+            agent_id: Some(agent),
+            session_id: Some(session),
+            user_id: None,
+            account: None,
+            reply_id: None,
+            job_id: None,
+            round: 0,
+            traffic_type: TRAFFIC.into(),
+            endpoint: "scripted".into(),
+            model: "scripted".into(),
+            credential_owner: "operator".into(),
+            fallback: "none".into(),
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            reasoning_tokens: 0,
+            usage_source: outturn::api::usage::UsageSource::Reported,
+            provider_usage: None,
+            service_tier: None,
+        },
+    )
+    .await
+    .expect("ledger row");
+}
+
+const SMALL: Estimate = Estimate {
+    input: 10,
+    output: 10,
+};
+
+async fn admit(pool: &PgPool, s: &Space, session: Uuid, now: Timestamp) -> Admission {
+    caps::admit(pool, s.acme, session, TRAFFIC, SMALL, now)
+        .await
+        .expect("admit")
+}
+
+fn held(admission: Admission) -> String {
+    match admission {
+        Admission::Held(why) => why,
+        other => panic!("not held: {other:?}"),
+    }
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// Answers every call with one word.
+struct Scripted;
+
+#[async_trait::async_trait]
+impl LlmProvider for Scripted {
+    fn provider(&self) -> Provider {
+        Provider::Mock
+    }
+
+    async fn chat_completion(
+        &self,
+        _: &outturn::llm::ChatCompletionRequest,
+    ) -> Result<outturn::llm::ChatCompletionResponse, ProviderError> {
+        Err(ProviderError::Unavailable)
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        _: &outturn::llm::ChatCompletionRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<outturn::llm::StreamChunk, ProviderError>>,
+        ProviderError,
+    > {
+        use futures::StreamExt;
+        let chunk = outturn::llm::StreamChunk {
+            id: "scripted".into(),
+            object: "chat.completion.chunk".into(),
+            created: 0,
+            model: "scripted".into(),
+            choices: vec![outturn::llm::StreamChoice {
+                index: 0,
+                delta: outturn::llm::Delta {
+                    content: Some("Hello".into()),
+                    ..Default::default()
+                },
+                finish_reason: Some("stop".into()),
+            }],
+            usage: None,
+            service_tier: None,
+        };
+        Ok(futures::stream::iter([Ok(chunk)]).boxed())
+    }
+
+    fn endpoint(&self) -> String {
+        "scripted".into()
+    }
+}
+
+/// The real gateway, over the scripted provider and this database.
+fn gateway(h: &Harness, pool: PgPool) -> axum::Router {
+    let validator = TokenValidator::new(&h.public_key, outturn::auth::AUDIENCE_GATEWAY)
+        .expect("gateway validator");
+    outturn::gateway::routes(Arc::new(
+        outturn::gateway::GatewayState::new(vec![Arc::new(Scripted)], validator).with_health(pool),
+    ))
+}
+
+fn turn_token(h: &Harness, s: &Space, session: Uuid) -> String {
+    h.minter
+        .mint_turn(
+            session,
+            s.acme,
+            outturn::egress::commit::empty_root(),
+            outturn::egress::gate::Gates::none().root(s.acme),
+            None,
+        )
+        .expect("token")
+}
+
+/// Asks the gateway for a model call. The reservation it named, and its body.
+async fn call(app: &axum::Router, route: &str, token: &str) -> (StatusCode, Option<Uuid>, String) {
+    let request = Request::post(route)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header(outturn::protocol::TRAFFIC_HEADER, TRAFFIC)
+        .body(Body::from(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let reservation = outturn::protocol::reservation_in(response.headers());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        reservation,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+const STREAM: &str = "/v1/chat/completions/stream";
+
+/// With no cap set a call is answered as it always was: nothing is set aside,
+/// nothing is named on the response, and no hold is taken however much is used.
+#[tokio::test]
+async fn with_no_cap_nothing_is_counted_or_held() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    spend(pool, &s, s.agent, session, [i32::MAX, 0, 0, 0]).await;
+
+    let app = gateway(&h, pool.clone());
+    let (status, reservation, body) = call(&app, STREAM, &turn_token(&h, &s, session)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hello"), "{body}");
+    assert!(!body.contains("outturn"), "{body}");
+    assert_eq!(reservation, None);
+    assert_eq!(
+        admit(pool, &s, session, Timestamp::now()).await,
+        Admission::Uncapped
+    );
+    caps::enforce(pool, s.acme, s.agent, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(count(pool, "token_reservations").await, 0);
+    assert_eq!(count(pool, "inhibitors").await, 0);
+    finish!(h);
+}
+
+/// Input, output and cache writes count, and cache reads do not. An agent's
+/// cap counts that agent alone and holds that agent alone.
+#[tokio::test]
+async fn an_agents_cap_counts_and_holds_that_agent_only() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let (_, body) = h
+        .post("/v1/agents", Some(&s.admin), r#"{"name":"B","slug":"b"}"#)
+        .await;
+    let other = id_in(&body);
+    let mine = a_session(&h, &s, s.agent).await;
+    let theirs = a_session(&h, &s, other).await;
+    let pool = &h.db.pool;
+    let now = Timestamp::now();
+
+    // The workspace's value is each agent's default, and an agent's own
+    // replaces it.
+    let own = format!("/v1/agents/{}/settings/agent_daily_tokens", s.agent);
+    assert_eq!(
+        put(&h, "/v1/settings/agent_daily_tokens", &s.admin, 1.into()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put(&h, &own, &s.admin, 1000.into()).await,
+        StatusCode::NO_CONTENT
+    );
+
+    spend(pool, &s, s.agent, mine, [300, 300, 1_000_000, 300]).await;
+    let Admission::Reserved(id) = admit(pool, &s, mine, now).await else {
+        panic!("900 of 1,000 is under the cap");
+    };
+    caps::settle(pool, s.acme, id).await.unwrap();
+
+    spend(pool, &s, s.agent, mine, [0, 0, 0, 100]).await;
+    let why = held(admit(pool, &s, mine, now).await);
+    assert!(
+        why.contains("this agent") && why.contains("1,000 tokens used today"),
+        "{why}"
+    );
+    assert!(why.contains("lifts at 00:00 UTC on"), "{why}");
+
+    // The other agent has used nothing, so its own cap of one token allows it.
+    assert!(matches!(
+        admit(pool, &s, theirs, now).await,
+        Admission::Reserved(_)
+    ));
+    let scope: (String, Option<Uuid>) =
+        sqlx::query_as("select level, agent_id from inhibitors where held_by = $1")
+            .bind(caps::HOLDER)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(scope, ("agent".to_string(), Some(s.agent)));
+    finish!(h);
+}
+
+/// The workspace's cap is the operator's until it is handed over, and never an
+/// agent's.
+#[tokio::test]
+async fn a_workspaces_cap_is_the_operators_unless_handed_over() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let own = "/v1/settings/workspace_daily_tokens";
+    assert_eq!(
+        put(&h, own, &s.admin, 5.into()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(
+            &h,
+            "/v1/platform/settings/daily_tokens_set_by",
+            &s.root,
+            "workspace".into()
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put(&h, own, &s.admin, 5.into()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put(
+            &h,
+            &format!("/v1/agents/{}/settings/workspace_daily_tokens", s.agent),
+            &s.admin,
+            5.into()
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    finish!(h);
+}
+
+/// Eight turns at once, each calling until it is refused, on estimates far
+/// below what a call costs. The total goes past the cap by no more than one
+/// call each, and every call that started did so under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_turns_overshoot_a_cap_by_at_most_one_call_each() {
+    const TURNS: i64 = 8;
+    const CAP: i64 = 20_000;
+    const COST: i32 = 3_000;
+
+    let h = harness_or_skip!();
+    let s = Arc::new(a_space(&h).await);
+    cap_workspace(&h, &s, CAP as u64).await;
+    let app = gateway(&h, h.db.pool.clone());
+    let together = Arc::new(tokio::sync::Barrier::new(TURNS as usize));
+
+    let mut turns = tokio::task::JoinSet::new();
+    for _ in 0..TURNS {
+        let session = a_session(&h, &s, s.agent).await;
+        let token = turn_token(&h, &s, session);
+        let (app, s, pool, together) = (
+            app.clone(),
+            Arc::clone(&s),
+            h.db.pool.clone(),
+            Arc::clone(&together),
+        );
+        turns.spawn(async move {
+            let mut calls = 0;
+            // Every turn has its first call in flight before any is recorded.
+            loop {
+                let (status, reservation, body) = call(&app, STREAM, &token).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                if calls == 0 {
+                    together.wait().await;
+                }
+                if body.contains("\"suspended\":true") {
+                    assert!(!body.contains("Hello"), "{body}");
+                    return calls;
+                }
+                let reservation = reservation.expect("a capped call names its reservation");
+                spend(&pool, &s, s.agent, session, [COST, 0, 0, 0]).await;
+                caps::settle(&pool, s.acme, reservation).await.unwrap();
+                calls += 1;
+            }
+        });
+    }
+    let calls: i64 = turns.join_all().await.into_iter().map(i64::from).sum();
+
+    let used = calls * i64::from(COST);
+    assert!(used >= CAP, "turns were held at {used}, under the cap");
+    assert!(
+        used < CAP + TURNS * i64::from(COST),
+        "{used} used of {CAP}: more than one call each past the cap"
+    );
+    assert_eq!(count(&h.db.pool, "token_reservations").await, 0);
+    assert_eq!(count(&h.db.pool, "inhibitors").await, 1, "one hold, shared");
+    finish!(h);
+}
+
+/// What is set aside for calls in flight counts, so a second call is refused
+/// while the first may take the total to the cap, and the reason says so.
+#[tokio::test]
+async fn calls_in_flight_count_against_the_cap() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    cap_workspace(&h, &s, 20).await;
+    let now = Timestamp::now();
+
+    let Admission::Reserved(first) = admit(&h.db.pool, &s, session, now).await else {
+        panic!("nothing was used yet");
+    };
+    let why = held(admit(&h.db.pool, &s, session, now).await);
+    assert!(why.contains("20 set aside for calls in progress"), "{why}");
+
+    // Settled for less than was set aside, the total is under the cap again.
+    spend(&h.db.pool, &s, s.agent, session, [5, 0, 0, 0]).await;
+    caps::settle(&h.db.pool, s.acme, first).await.unwrap();
+    assert_eq!(caps::review(&h.db.pool, now).await.unwrap(), 1);
+    assert_eq!(count(&h.db.pool, "inhibitors").await, 0);
+    finish!(h);
+}
+
+/// A gateway lost mid-call never settles or renews its reservation. It counts
+/// until it expires and not after, and the review then deletes it.
+#[tokio::test]
+async fn a_reservation_left_by_a_crash_stops_counting_when_it_expires() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    cap_workspace(&h, &s, 20).await;
+    let pool = &h.db.pool;
+    // Early in a day, so nothing here crosses midnight.
+    let began = Timestamp::utc_midnight(Timestamp::now().utc_date()).unwrap();
+    let second = SignedDuration::from_secs(1);
+
+    let Admission::Reserved(lost) = admit(pool, &s, session, began).await else {
+        panic!("nothing was used yet");
+    };
+    let lapses = began + caps::RESERVED_FOR;
+    held(admit(pool, &s, session, lapses - second).await);
+    assert_eq!(caps::review(pool, lapses - second).await.unwrap(), 0);
+
+    // A call still running renews, and goes on counting.
+    caps::renew(pool, lost, lapses - second).await.unwrap();
+    held(admit(pool, &s, session, lapses + second).await);
+
+    let lapses = lapses - second + caps::RESERVED_FOR;
+    assert!(matches!(
+        admit(pool, &s, session, lapses).await,
+        Admission::Reserved(_)
+    ));
+    assert_eq!(
+        caps::review(pool, lapses).await.unwrap(),
+        0,
+        "held again by the new call"
+    );
+    let left: Vec<Uuid> = sqlx::query_scalar("select id from token_reservations")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert!(left.len() == 1 && left[0] != lost, "{left:?}");
+    finish!(h);
+}
+
+/// Lifting a cap's hold deletes that hold and no other. The turn it parked is
+/// still held by what else covers it.
+#[tokio::test]
+async fn lifting_a_caps_hold_leaves_every_other_hold() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    cap_workspace(&h, &s, 100).await;
+    let pool = &h.db.pool;
+    let now = Timestamp::now();
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    held(admit(pool, &s, session, now).await);
+
+    let store = PostgresInhibitorStore::new(pool.clone());
+    let mut others = Vec::new();
+    for (scope, strength) in [
+        (
+            Scope::Workspace {
+                workspace_id: s.acme,
+            },
+            Strength::Stopped,
+        ),
+        (
+            Scope::Agent {
+                workspace_id: s.acme,
+                agent_id: s.agent,
+            },
+            Strength::Suspended,
+        ),
+        (
+            Scope::Session {
+                workspace_id: s.acme,
+                session_id: session,
+            },
+            Strength::Suspended,
+        ),
+    ] {
+        others.push(
+            store
+                .take(TakeInhibitor {
+                    scope,
+                    strength,
+                    reason: "something else".into(),
+                    held_by: Uuid::now_v7().to_string(),
+                })
+                .await
+                .expect("hold")
+                .id,
+        );
+    }
+
+    assert_eq!(caps::review(pool, now).await.unwrap(), 0, "still reached");
+    cap_workspace(&h, &s, 101).await;
+    assert_eq!(caps::review(pool, now).await.unwrap(), 1);
+    let mut left: Vec<Uuid> = sqlx::query_scalar("select id from inhibitors")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    left.sort();
+    others.sort();
+    assert_eq!(left, others);
+    assert_eq!(count(pool, "token_cap_holds").await, 0);
+    finish!(h);
+}
+
+/// Midnight UTC lifts the hold: the day before it is still held, and at it the
+/// day's use starts again from nothing.
+#[tokio::test]
+async fn a_caps_hold_lifts_at_midnight_utc() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    cap_workspace(&h, &s, 100).await;
+    let pool = &h.db.pool;
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    // Today as the row has it, whatever the clock has done since.
+    let spent_at: Timestamp = sqlx::query_scalar("select occurred_at from usage_ledger")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    held(admit(pool, &s, session, spent_at).await);
+
+    let midnight =
+        Timestamp::utc_midnight(spent_at.utc_date()).unwrap() + SignedDuration::from_hours(24);
+    let before = midnight - SignedDuration::from_secs(1);
+    assert_eq!(caps::review(pool, before).await.unwrap(), 0);
+    assert_eq!(caps::review(pool, midnight).await.unwrap(), 1);
+    assert!(matches!(
+        admit(pool, &s, session, midnight).await,
+        Admission::Reserved(_)
+    ));
+    finish!(h);
+}
+
+/// A turn that has been handed to a runtime.
+struct Taken {
+    job: Uuid,
+    lease: String,
+    reply: Uuid,
+    token: String,
+}
+
+async fn say(h: &Harness, s: &Space, session: Uuid, words: &str) {
+    let (status, body) = h
+        .post(
+            &format!("/v1/agent-sessions/{session}/messages"),
+            Some(&s.admin),
+            &serde_json::json!({ "content": words }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+async fn take(h: &Harness, s: &Space) -> Option<Taken> {
+    let (status, body) = h
+        .post("/v1/work", Some(&h.runtime_token(s.acme)), "{}")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let a: Value = serde_json::from_str(&body).unwrap();
+    let text = |key: &str| a[key].as_str().unwrap_or_else(|| panic!("{key}: {a}"));
+    (!a.is_null()).then(|| Taken {
+        job: text("job_id").parse().unwrap(),
+        lease: text("lease_token").into(),
+        reply: text("reply_id").parse().unwrap(),
+        token: text("gateway_token").into(),
+    })
+}
+
+async fn report(h: &Harness, s: &Space, turn: &Taken, events: &[Value]) {
+    let lines: String = events.iter().map(|e| format!("{e}\n")).collect();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/work/{}/events", turn.job))
+        .header(
+            "authorization",
+            format!("Bearer {}", h.runtime_token(s.acme)),
+        )
+        .header(outturn::api::work::LEASE_HEADER, &turn.lease)
+        .body(Body::from(lines))
+        .expect("request");
+    let (status, body) = h.send(req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+fn done(content: &str, held: Option<&str>) -> Value {
+    serde_json::json!({
+        "kind": "done", "content": content, "prompt_tokens": 0, "completion_tokens": 0,
+        "held": held, "suspended": held.is_some(),
+    })
+}
+
+async fn job_state(pool: &PgPool, job: Uuid) -> String {
+    sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A turn that meets the cap partway, from the gateway's refusal to the reader.
+/// Its call is settled as it is recorded; the turn is parked, not failed, and
+/// the session is not latched; the reader is told which cap and until when,
+/// live and on a reload; and once the cap is raised the turn carries on, with
+/// the message it had taken offered to it again.
+#[tokio::test]
+async fn a_turn_that_meets_a_cap_is_held_and_carries_on() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    cap_workspace(&h, &s, 1000).await;
+    say(&h, &s, session, "one").await;
+    let turn = take(&h, &s).await.expect("a turn");
+    let app = gateway(&h, pool.clone());
+
+    let (_, reservation, body) = call(&app, STREAM, &turn.token).await;
+    assert!(body.contains("Hello"), "{body}");
+    let reservation = reservation.expect("a reservation");
+
+    // A message sent meanwhile was handed over on that call.
+    say(&h, &s, session, "two").await;
+    let taken = outturn::gateway::routing::take_pending(pool, session, turn.reply)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+
+    let usage = serde_json::json!({
+        "kind": "usage", "round": 0, "endpoint": "scripted", "model": "scripted",
+        "paid_by": "operator", "prompt_tokens": 1200, "completion_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+        "reservation": reservation,
+    });
+    // The runtime reports as it goes; here the call is recorded first, so the
+    // next one finds the cap reached.
+    spend(pool, &s, s.agent, session, [1000, 0, 0, 0]).await;
+    let (status, none, body) = call(&app, STREAM, &turn.token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(none, None);
+    let line: Value = serde_json::from_str(body.trim()).expect("one line");
+    assert_eq!(line["outturn"]["cancelled"], true);
+    assert_eq!(line["outturn"]["suspended"], true);
+    let why = line["outturn"]["held"].as_str().expect("why").to_string();
+    assert!(why.contains("daily token cap for this workspace"), "{why}");
+
+    report(
+        &h,
+        &s,
+        &turn,
+        &[
+            usage,
+            serde_json::json!({"kind": "delta", "idx": 0, "text": "Hello"}),
+            done("Hello", Some(&why)),
+        ],
+    )
+    .await;
+    assert_eq!(count(pool, "token_reservations").await, 0, "settled");
+    assert_eq!(job_state(pool, turn.job).await, "parked");
+    let latched: bool =
+        sqlx::query_scalar("select stopped_at is not null from agent_sessions where id = $1")
+            .bind(session)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!latched);
+
+    let told: Vec<(String, Value)> = sqlx::query_as(
+        "select kind, payload from events where session_id = $1 \
+         and kind in ('chat.held', 'chat.error')",
+    )
+    .bind(session)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, "chat.held");
+    assert_eq!(told[0].1["message"], why.as_str());
+    assert_eq!(told[0].1["resumable"], true);
+
+    let history = format!("/v1/agent-sessions/{session}/messages");
+    let (_, body) = h.get(&history, Some(&s.admin)).await;
+    let read: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(read["capped"], why.as_str(), "{body}");
+
+    // The panel of holds says who holds it in words.
+    let (_, body) = h.get("/v1/inhibitors", Some(&s.admin)).await;
+    assert!(body.contains("a daily token cap"), "{body}");
+
+    // The second message's own turn is refused before it starts, and parked.
+    assert!(take(&h, &s).await.is_none());
+
+    cap_workspace(&h, &s, 1_000_000).await;
+    assert_eq!(caps::review(pool, Timestamp::now()).await.unwrap(), 1);
+    let (_, body) = h.get(&history, Some(&s.admin)).await;
+    let read: Value = serde_json::from_str(&body).unwrap();
+    assert!(read.get("capped").is_none(), "{body}");
+
+    let again = take(&h, &s).await.expect("the turn carries on");
+    assert_eq!(again.job, turn.job);
+    assert_ne!(again.reply, turn.reply, "what it had said is kept");
+    let taken = outturn::gateway::routing::take_pending(pool, session, again.reply)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1, "the message was lost with the refused call");
+    finish!(h);
+}
+
+/// A cap's hold can lift between a call being refused and the turn being
+/// parked. The turn is given back at once rather than parked under nothing.
+#[tokio::test]
+async fn a_turn_parked_after_its_hold_lifted_is_given_back() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    say(&h, &s, session, "one").await;
+    let turn = take(&h, &s).await.expect("a turn");
+    report(&h, &s, &turn, &[done("", Some("a cap since lifted"))]).await;
+    assert_eq!(job_state(&h.db.pool, turn.job).await, "pending");
+    finish!(h);
+}
+
+/// The route that does not stream says a hold as a hold, marked apart from a
+/// provider's failure.
+#[tokio::test]
+async fn a_buffered_call_over_the_cap_is_marked_as_held() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let app = gateway(&h, h.db.pool.clone());
+    let token = turn_token(&h, &s, session);
+    cap_workspace(&h, &s, 100).await;
+
+    // No provider answered this one, so nothing stays set aside for it.
+    let (status, _, _) = call(&app, "/v1/chat/completions", &token).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(count(&h.db.pool, "token_reservations").await, 0);
+
+    spend(&h.db.pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    let (status, _, body) = call(&app, "/v1/chat/completions", &token).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(body.contains("100 tokens used today"), "{body}");
+    finish!(h);
+}
+
+/// Collects what is logged at error on this thread.
+#[derive(Clone, Default)]
+struct Errors(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Errors {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A gateway that cannot reach the database answers a running turn's calls,
+/// and logs at error that caps are not being checked.
+#[tokio::test]
+async fn an_unreachable_database_lets_the_call_go_ahead_and_says_so() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let token = turn_token(&h, &s, session);
+    // Closed, so every query on it fails at once.
+    let gone = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://nobody@127.0.0.1:1/gone_test")
+        .unwrap();
+    gone.close().await;
+    let app = gateway(&h, gone);
+
+    let errors = Errors::default();
+    let sink = errors.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || sink.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let (status, _, body) = call(&app, STREAM, &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hello"), "{body}");
+    let logged = String::from_utf8(errors.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("daily token caps are not being checked"),
+        "{logged}"
+    );
+    finish!(h);
+}
