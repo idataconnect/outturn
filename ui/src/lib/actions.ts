@@ -80,6 +80,13 @@ export type AlsoRequest = {
   money?: FieldMoney | null
 }
 
+/** Every request an approval covers, in the order they were made: the first is
+ *  described by the item itself, the rest by its `also`. */
+export function requestsOf(item: ActionItem): AlsoRequest[] {
+  const also = item.payload.also
+  return [item.payload as AlsoRequest, ...(Array.isArray(also) ? (also as AlsoRequest[]) : [])]
+}
+
 export function followUpOf(item: ActionItem): FollowUp | null {
   const f = item.payload.followup
   return f === 'unsent' || f === 'unknown' ? f : null

@@ -254,9 +254,42 @@ describe('approving several of one kind together', () => {
     render(<ActionQueue items={items} onAnswered={onAnswered} now={NOW} />)
     await userEvent.click(screen.getByRole('button', { name: 'Approve all 2' }))
     expect(answer).toHaveBeenCalledTimes(2)
-    expect(answer).toHaveBeenCalledWith(items[0].id, { approved: true })
-    expect(answer).toHaveBeenCalledWith(items[1].id, { approved: true })
+    expect(answer).toHaveBeenCalledWith(items[0].id, { approved: true, requests: 1 })
+    expect(answer).toHaveBeenCalledWith(items[1].id, { approved: true, requests: 1 })
     expect(onAnswered).toHaveBeenCalled()
+  })
+
+  it('lists and counts every request of an approval that covers several', async () => {
+    const charge = (path: string, pounds: number) => ({
+      method: 'POST',
+      host: 'pay.example.com',
+      path,
+      money: {
+        amount: pounds * 100,
+        currency: 'GBP',
+        minor_units: 2,
+        display: `£${pounds}.00`,
+        figure: String(pounds),
+        field: 'amount_pence',
+      },
+    })
+    const items = [
+      item({
+        id: idAt(NOW - 120_000),
+        payload: { ...charge('/a', 30), also: [charge('/b', 400)] },
+      }),
+      item({ id: idAt(NOW - 60_000), payload: charge('/c', 20) }),
+    ]
+    render(<ActionQueue items={items} now={NOW} />)
+    const group = screen.getByRole('region', { name: /approve all/i })
+    expect(group).toHaveTextContent('£30.00 · POST /a on pay.example.com')
+    expect(group).toHaveTextContent('£400.00 · POST /b on pay.example.com')
+    // The row does not show the first amount as if it were the whole.
+    expect(screen.getAllByText('£30.00', { exact: false })).toHaveLength(1)
+    expect(screen.getByText(/— 2 requests/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Approve all 3' }))
+    expect(answer).toHaveBeenCalledWith(items[0].id, { approved: true, requests: 2 })
+    expect(answer).toHaveBeenCalledWith(items[1].id, { approved: true, requests: 1 })
   })
 
   it('shows a failure against its item and leaves that one pending', async () => {

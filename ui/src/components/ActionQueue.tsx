@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { CircleUser, Clock, Inbox, Moon, ShieldQuestion } from 'lucide-react'
 
-import { answerApproval, followUpOf, type ActionItem } from '../lib/actions'
+import { answerApproval, followUpOf, requestsOf, type ActionItem } from '../lib/actions'
 import { waitingFor } from '../lib/elapsed'
 import { moneyOf, riskOf, show } from '../lib/money'
 import RiskBadge from './RiskBadge'
@@ -161,7 +161,10 @@ function ApproveAll({
     const failed: Record<string, string> = {}
     for (const item of items) {
       try {
-        await answerApproval(item.id, { approved: true })
+        await answerApproval(item.id, {
+          approved: true,
+          requests: requestsOf(item).length,
+        })
         done.push(item.id)
       } catch (e) {
         failed[item.id] = e instanceof Error ? e.message : 'that could not be sent'
@@ -173,24 +176,46 @@ function ApproveAll({
   }
 
   const kind = label(items[0].kind)
+  // Requests rather than items: one approval can cover several.
+  const count = items.reduce((n, item) => n + requestsOf(item).length, 0)
   return (
     <section
       aria-label={`Approve all: ${kind}`}
       className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950/40"
     >
       <p className="text-sm font-medium text-surface-900 dark:text-surface-100">
-        {items.length} waiting: {kind}
+        {count} waiting: {kind}
         {workspace && <span className="font-normal"> in {workspace}</span>}
       </p>
       <ul className="mt-1.5 space-y-0.5 text-xs text-surface-700 dark:text-surface-300">
         {items.map((item) => ({ item, money: moneyOf(item.payload) })).map(({ item, money }) => (
           <li key={item.id}>
-            {money && (
-              <span className="font-medium text-surface-900 dark:text-surface-100">
-                {show(money)} ·{' '}
-              </span>
+            {requestsOf(item).length > 1 ? (
+              <>
+                {requestsOf(item).length} requests, approved together:
+                <ol className="ml-4 list-decimal">
+                  {requestsOf(item).map((r, i) => (
+                    <li key={i}>
+                      {r.money && (
+                        <span className="font-medium text-surface-900 dark:text-surface-100">
+                          {show(r.money)} ·{' '}
+                        </span>
+                      )}
+                      {r.method} {r.path} on {r.host}
+                    </li>
+                  ))}
+                </ol>
+              </>
+            ) : (
+              <>
+                {money && (
+                  <span className="font-medium text-surface-900 dark:text-surface-100">
+                    {show(money)} ·{' '}
+                  </span>
+                )}
+                {summarize(item) ?? shortId(item.id)}
+              </>
             )}
-            {summarize(item) ?? shortId(item.id)}
             {failures[item.id] && (
               <span role="alert" className="text-red-700 dark:text-red-400">
                 {' '}
@@ -206,7 +231,7 @@ function ApproveAll({
         onClick={() => void approveAll()}
         className="mt-2 rounded-md bg-brand-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
       >
-        {busy ? 'Sending…' : items.length > 1 ? `Approve all ${items.length}` : 'Approve'}
+        {busy ? 'Sending…' : count > 1 ? `Approve all ${count}` : 'Approve'}
       </button>
     </section>
   )
@@ -225,9 +250,12 @@ function ActionRow({
 }) {
   const age = waitingFor(item.id, now)
   const Icon = ICONS[iconKey(item.kind)]
-  const summary = summarize(item)
+  // The summary and the amount are the first request's alone, so an approval
+  // of several says how many instead.
+  const requests = requestsOf(item).length
+  const summary = requests > 1 ? `${requests} requests` : summarize(item)
   const risk = riskOf(item.payload)
-  const money = moneyOf(item.payload)
+  const money = requests > 1 ? null : moneyOf(item.payload)
 
   // A real `button` when there is somewhere to go, rather than a div wearing a
   // button's role: Enter and Space, the focus ring and the accessibility tree
