@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod breaker;
+pub mod caps;
 pub mod catalog;
 pub mod chains;
 pub mod db;
