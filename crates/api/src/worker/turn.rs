@@ -664,6 +664,7 @@ impl Worker {
                         }
                     }
                     Ok(ExecuteEvent::Usage {
+                        call_key: _,
                         round,
                         traffic_type: call_traffic,
                         endpoint,
