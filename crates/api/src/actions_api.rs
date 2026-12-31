@@ -82,9 +82,12 @@ pub async fn queue(
             .map(Json);
     }
 
-    let items = state
+    let mut items = state
         .actions
         .queue_for_user_everywhere(claims.subject, query.after, limit + 1)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    super::gated::mark_gathering(&state.pool, &mut items)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -138,9 +141,12 @@ async fn wait_for_change(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let read = || async {
-        let items = state
+        let mut items = state
             .actions
             .queue_for_user_everywhere(user_id, after, limit + 1)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        super::gated::mark_gathering(&state.pool, &mut items)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(super::Page::from_rows(items, limit, |i| i.id))

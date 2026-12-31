@@ -1,6 +1,8 @@
 import type { ToolCallMessagePartProps } from '@assistant-ui/react'
 import type { ReactNode } from 'react'
-import { Check, LoaderCircle, ShieldQuestion, TriangleAlert } from 'lucide-react'
+import { Ban, Check, LoaderCircle, ShieldQuestion, TriangleAlert } from 'lucide-react'
+
+import { heldRequest, type HeldAnswer } from '../lib/held'
 
 /**
  * A tool the agent ran, shown above the reply it fed.
@@ -47,9 +49,12 @@ function errorMessage(details: string): string {
 /**
  * Four states, told apart at a glance: a spinner while the tool is running,
  * a tick once it has answered, a warning if what came back was an error, and
- * the approval prompt's own amber and shield if it is waiting on somebody.
- * Held is not failed: drawn red, a call nobody has answered yet read as one
- * that went wrong.
+ * a shield if it is waiting on somebody.
+ * Held is not failed, so it is never drawn as one: no red, no warning sign,
+ * and none of the refusal's own words, which say "error" because they are
+ * written for the model. It says it is waiting for approval and which request
+ * that is; once somebody answers, it says who approved or declined it, in the
+ * colors of an ordinary call.
  * The action reads in the present tense either way -- "Fetching..." -- so
  * the icon is what says whether that is happening or has happened.
  */
@@ -69,25 +74,52 @@ export default function ToolCall({
   const isError = !gated && (args?.isError === true || failure !== undefined)
   const pending = args?.pending === true && !isError && !gated
   const details = typeof args?.details === 'string' ? args.details : ''
+  const answer = gated ? ((args?.answer as HeldAnswer | null | undefined) ?? null) : null
+  const waiting = gated && answer === null
+  const request = gated ? heldRequest(details) : null
 
   return (
     <div
       // The state as a fact, for anything that needs to know which it is
       // without reading it back out of the colors.
-      data-state={gated ? 'gated' : isError ? 'error' : pending ? 'pending' : 'done'}
+      data-state={
+        waiting
+          ? 'gated'
+          : answer
+            ? answer.approved
+              ? 'approved'
+              : 'declined'
+            : isError
+              ? 'error'
+              : pending
+                ? 'pending'
+                : 'done'
+      }
       className={`mb-2 rounded-md border px-3 py-2 text-xs ${
-        gated
-          ? 'border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40'
+        waiting
+          ? 'border-amber-300 bg-surface-50 dark:border-amber-700/60 dark:bg-surface-800'
           : isError
             ? 'border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/40'
             : 'border-surface-200 bg-surface-50 dark:border-surface-700 dark:bg-surface-800'
       }`}
     >
       <div className="flex items-start gap-2">
-        {gated ? (
+        {waiting ? (
           <ShieldQuestion
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400"
             aria-label="Waiting for approval"
+            role="img"
+          />
+        ) : answer && !answer.approved ? (
+          <Ban
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-surface-500 dark:text-surface-400"
+            aria-label="Declined"
+            role="img"
+          />
+        ) : answer ? (
+          <Check
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400"
+            aria-label="Approved"
             role="img"
           />
         ) : isError ? (
@@ -131,8 +163,21 @@ export default function ToolCall({
 
           {children}
 
-          {gated && details && (
-            <p className="mt-1 text-amber-700 first-letter:uppercase dark:text-amber-300">{details}</p>
+          {waiting && (
+            <p className="mt-1 text-surface-700 dark:text-surface-300">
+              Waiting for approval{request && <>: <span className="font-mono">{request}</span></>}
+            </p>
+          )}
+          {answer && (
+            <p className="mt-1 text-surface-700 dark:text-surface-300">
+              {answer.approved ? 'Approved' : 'Declined'}
+              {answer.by ? ` by ${answer.by}` : ''}
+              {request && (
+                <>
+                  : <span className="font-mono">{request}</span>
+                </>
+              )}
+            </p>
           )}
 
           {isError && (failure ?? details) && (

@@ -290,14 +290,14 @@ export default function AutoApprovalEditor() {
           {evidence.history && evidence.history.length > 0 && (
             <>
               <p className="mt-3 text-xs text-surface-600 dark:text-surface-400">
-                The last {evidence.history.length} approvals of what this covers, against its tests, the risk
+                The last {evidence.history.length} requests this covers, against its tests, the risk
                 each amount works out to under the bands as they stand, and the day's total. Fields outside the
                 tests are not part of this.
               </p>
               <ul className="mt-2 space-y-1 text-xs">
-                {evidence.history.map((h) => (
+                {evidence.history.map((h, i) => (
                   <li
-                    key={h.item_id}
+                    key={`${h.item_id}/${i}`}
                     className={
                       h.would && h.answer === 'declined'
                         ? 'text-red-700 dark:text-red-400'

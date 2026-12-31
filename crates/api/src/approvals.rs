@@ -226,6 +226,11 @@ pub struct AnswerApproval {
     /// yes -- see `docs/approvals.md`.
     #[serde(default)]
     pub covers_unit: bool,
+    /// How many requests the answerer was shown. Refused where the approval
+    /// covers a different number, since it then covers one they did not see.
+    /// Absent from a client that does not say, which is answered as before.
+    #[serde(default)]
+    pub requests: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +307,35 @@ pub async fn answer(
         Authority::ApprovalsAnswer,
     )
     .await?;
+
+    // Not while the turn that raised it is still running: until it parks, the
+    // rest of its gated calls may yet join the approval (docs/approvals.md,
+    // "Approval sets"), and a yes now would answer only the part shown so far.
+    // Too early rather than a conflict, so a client can say it is waiting for
+    // the agent to finish its step and offer the question again once it has.
+    if super::gated::gathering(&state.pool, &item)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err((
+            StatusCode::TOO_EARLY,
+            "the agent is still finishing the step this approval is for".to_string(),
+        ));
+    }
+
+    // An answer is to the requests the person was shown. One read before the
+    // rest of its turn's calls joined is refused, so it cannot approve what was
+    // not on screen.
+    let requests = super::gated::requests_of(&item.payload).count();
+    if input.requests.is_some_and(|shown| shown != requests) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "this approval now covers {requests} requests, which is not what was shown. \
+                 Reload to see all of them"
+            ),
+        ));
+    }
 
     let held: Option<Uuid> = item
         .payload
@@ -422,6 +456,7 @@ pub async fn answer(
                     answered_by: Some(claims.subject),
                     answered_by_name: who.as_ref().map(|u| u.display_name.as_str()),
                     note: input.note.as_deref(),
+                    requests,
                 },
             )
             .await;

@@ -337,6 +337,7 @@ async fn answering_an_approval_is_recorded_in_the_conversation() {
                 answered_by: None,
                 answered_by_name: Some("Ada"),
                 note: Some("checked with the guest"),
+                requests: 1,
             },
         )
         .await
@@ -410,6 +411,7 @@ async fn a_decline_is_recorded_as_a_decline() {
                 answered_by: None,
                 answered_by_name: None,
                 note: None,
+                requests: 1,
             },
         )
         .await

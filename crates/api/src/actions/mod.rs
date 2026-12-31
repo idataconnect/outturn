@@ -290,7 +290,18 @@ pub trait ActionStore: Send + Sync {
     ///
     /// Takes the workspace explicitly rather than reading it from the item so
     /// that a caller cannot raise into a workspace it did not mean to.
-    async fn raise(&self, workspace_id: Uuid, item: NewItem) -> Result<Uuid, ActionError>;
+    async fn raise(&self, workspace_id: Uuid, item: NewItem) -> Result<Uuid, ActionError> {
+        self.raise_holding(workspace_id, item, None).await
+    }
+
+    /// Raises an item and holds a request under it, both or neither: an
+    /// approval whose request was not held would be answered and send nothing.
+    async fn raise_holding(
+        &self,
+        workspace_id: Uuid,
+        item: NewItem,
+        held: Option<crate::held::NewHeld>,
+    ) -> Result<Uuid, ActionError>;
 
     /// Settles an item.
     ///
@@ -412,6 +423,27 @@ pub trait ActionStore: Send + Sync {
         workspace_id: Uuid,
         session_id: Uuid,
     ) -> Result<Option<ActionItem>, ActionError>;
+
+    /// Tells whoever is waiting on an item that it changed, without changing
+    /// it: an approval whose turn has just parked has become answerable, and
+    /// an inbox showing it as still gathering has to read it again.
+    async fn announce_item(&self, workspace_id: Uuid, item_id: Uuid) -> Result<(), ActionError>;
+
+    /// Adds a request to an open approval: its description to the item's
+    /// `also`, and the request itself held under the item, so answering the
+    /// item answers it too. Written together, so a person is never shown a
+    /// request that would not be sent, nor one sent that they were not shown.
+    /// Whoever is waiting on the item is told it changed.
+    ///
+    /// False where the item is no longer open: it was answered meanwhile, and
+    /// the request has to be asked about on its own.
+    async fn join_approval(
+        &self,
+        workspace_id: Uuid,
+        item_id: Uuid,
+        entry: serde_json::Value,
+        held: crate::held::NewHeld,
+    ) -> Result<bool, ActionError>;
 
     /// What became of one item that is no longer open, if it was ever this
     /// person's to answer.

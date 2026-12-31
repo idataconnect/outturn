@@ -1781,3 +1781,141 @@ async fn an_overridden_act_policy_converts_to_nothing() {
     assert_eq!(rules[0]["under"]["amount"], 1000);
     finish!(h);
 }
+
+/// Relays a refused request whole, as the runtime does, so it can be held.
+async fn relay(
+    h: &Harness,
+    job: Uuid,
+    lease: Uuid,
+    session: Uuid,
+    method: &str,
+    path: &str,
+    pence: i64,
+) -> Value {
+    let (status, body) = h
+        .send(
+            Request::post("/v1/work/gated")
+                .header("authorization", format!("Bearer {TEST_RUNTIME_KEY}"))
+                .header(outturn::api::work::LEASE_HEADER, lease.to_string())
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": session, "job_id": job, "method": method,
+                        "host": CHARGE_HOST, "path": path,
+                        "url": format!("https://{CHARGE_HOST}{path}"),
+                        "body": serde_json::json!({
+                            "booking_id": "bk_1", "amount_pence": pence,
+                        }).to_string(),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// A call joins the open approval only where the same people would be asked
+/// about it, by the same turn, for the same act; the rest are not held, and say
+/// so. What does join counts in the history of what people approved.
+#[tokio::test]
+async fn only_a_request_for_the_same_people_joins_and_each_one_counts() {
+    let h = harness_or_skip!();
+    let c = a_policy_on(&h, &money_charge_file(), &low_charges_policy()).await;
+    let (job, lease, _) = a_turn(&h, &c).await;
+    let session: Uuid =
+        sqlx::query_scalar("select (payload->>'session_id')::uuid from jobs where id = $1")
+            .bind(job)
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+
+    // £60 and £70 are both medium; £300 is high, and may be asked of others.
+    let first = relay(&h, job, lease, session, "POST", "/charges", 6000).await;
+    assert_eq!(first["held"], true);
+    let second = relay(&h, job, lease, session, "POST", "/charges", 7000).await;
+    assert_eq!(second["held"], true);
+    assert_eq!(second["item_id"], first["item_id"]);
+    let high = relay(&h, job, lease, session, "POST", "/charges", 30000).await;
+    assert_eq!(high["held"], false);
+    assert_eq!(high["park"], true);
+    let item: Uuid = first["item_id"].as_str().unwrap().parse().unwrap();
+
+    // Raised for another act, or by another turn: not joined either.
+    for change in [
+        "update action_items set kind = 'approval.refund' where id = $1",
+        "update action_items set kind = 'approval.charge', \
+                payload = payload || '{\"job_id\":\"00000000-0000-0000-0000-000000000000\"}' \
+         where id = $1",
+    ] {
+        sqlx::query(change)
+            .bind(item)
+            .execute(&h.db.pool)
+            .await
+            .unwrap();
+        let other = relay(&h, job, lease, session, "POST", "/charges", 8000).await;
+        assert_eq!(other["held"], false, "{change}");
+    }
+    let held: i64 = sqlx::query_scalar("select count(*) from held_requests where item_id = $1")
+        .bind(item)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 2);
+
+    // Both amounts are in what people approved, not only the first.
+    sqlx::query("update action_items set state = 'resolved' where id = $1")
+        .bind(item)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let (status, body) = h
+        .get("/v1/approvals/amounts?requires=charge", Some(&c.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let amounts: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(amounts["currencies"][0]["approved"], 2, "{body}");
+    assert_eq!(
+        amounts["currencies"][0]["max"]["display"], "£70.00",
+        "{body}"
+    );
+    assert_eq!(
+        amounts["currencies"][0]["total"]["display"], "£130.00",
+        "{body}"
+    );
+    let (status, body) = h.get("/v1/approval-rules", Some(&c.admin)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rules: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rules["operations"][0]["asked"], 2, "{body}");
+
+    // A declined approval disagrees with a policy in trial only where the
+    // policy would have let all of it through.
+    let evidence = async |set: &str| -> Value {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update action_items set state = 'cancelled', payload = {set} where id = $1"
+        )))
+        .bind(item)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+        let (status, body) = h
+            .get(
+                &format!("/v1/approval-policies/{}/evidence", c.policy),
+                Some(&c.admin),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let mark = format!(r#"'{{"would_auto_approve":"{}"}}'::jsonb"#, c.policy);
+    let one = evidence(&format!("payload || {mark}")).await;
+    assert_eq!(one["trial_declined"], 0, "{one}");
+    let all = evidence(&format!(
+        "jsonb_set(payload, '{{also,0}}', payload->'also'->0 || {mark})"
+    ))
+    .await;
+    assert_eq!(all["trial_declined"], 2, "{all}");
+
+    finish!(h);
+}

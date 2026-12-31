@@ -347,7 +347,9 @@ impl Puller {
                         )
                         .await
                     })
-                        as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = crate::component::Relayed> + Send>,
+                        >
                 })
             }),
             on_absorbed: Some(sinks.on_absorbed),
@@ -908,7 +910,7 @@ async fn report_gated(
     session_id: Uuid,
     job_id: Uuid,
     refused: crate::component::GatedRequest,
-) -> bool {
+) -> crate::component::Relayed {
     let response = http
         .post(format!("{}/v1/work/gated", api_url.trim_end_matches('/')))
         .bearer_auth(runtime_key)
@@ -934,13 +936,25 @@ async fn report_gated(
         .send()
         .await;
 
+    use crate::component::Relayed;
     match response {
-        Ok(response) if response.status().is_success() => response
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("park").and_then(|p| p.as_bool()))
-            .unwrap_or(false),
+        Ok(response) if response.status().is_success() => {
+            let raised = response.json::<serde_json::Value>().await.ok();
+            let park = raised
+                .as_ref()
+                .and_then(|v| v.get("park").and_then(|p| p.as_bool()))
+                .unwrap_or(false);
+            // Absent from an API that held every request it parked on.
+            let held = raised
+                .as_ref()
+                .and_then(|v| v.get("held").and_then(|h| h.as_bool()))
+                .unwrap_or(true);
+            match (park, held) {
+                (false, _) => Relayed::NotAsked,
+                (true, true) => Relayed::Held,
+                (true, false) => Relayed::NotHeld,
+            }
+        }
         Ok(response) => {
             // Refused by the API, which is what a relay for an ungated request
             // gets. Worth seeing: the honest causes are a race with a skill
@@ -950,11 +964,11 @@ async fn report_gated(
                 status = %response.status(),
                 "the API would not raise an approval for a refused request"
             );
-            false
+            Relayed::NotAsked
         }
         Err(e) => {
             tracing::warn!(job_id = %job_id, error = %e, "could not report a gated refusal");
-            false
+            Relayed::NotAsked
         }
     }
 }

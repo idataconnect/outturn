@@ -661,3 +661,137 @@ async fn a_sent_request_is_still_told_on_a_later_turn() {
 
     finish!(h);
 }
+
+/// A pod lost while sending the first of two requests approved together: the
+/// second is not handed to the turn's retry, since what the first came to is
+/// not known, and a person is asked about each.
+#[tokio::test]
+async fn a_request_lost_in_flight_stops_the_rest_of_its_approval() {
+    let h = harness_or_skip!();
+    let acme = h.make_workspace("Acme", "acme").await;
+    let admin = h
+        .login_as("admin@acme.example", None, Some((acme, "admin")))
+        .await;
+    let (session, job, lease) = a_turn_that_may_charge(&h, &admin).await;
+    // One shape, since the note is not bound, and two requests.
+    let mut item = String::new();
+    for note in ["first", "second"] {
+        let body = format!(r#"{{"amount_pence":78000,"booking_id":"bk_1","note":"{note}"}}"#);
+        let (status, body) = report_refused_charge(&h, session, job, lease, &body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let raised: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(raised["held"], true, "{body}");
+        item = raised["item_id"].as_str().unwrap().to_string();
+    }
+    outturn::jobs::park(&h.db.pool, job, Some(lease))
+        .await
+        .expect("park");
+    let (status, body) = post_with_cookie(
+        &h,
+        &format!("/v1/approvals/{item}/answer"),
+        &admin,
+        r#"{"approved":true,"requests":2}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (job, lease, assignment) = take_assignment(&h).await;
+    let held: Vec<String> = assignment["held"]
+        .as_array()
+        .expect("held")
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(held.len(), 2, "{assignment}");
+    let (status, body) = mark_sending(&h, job, lease, &held[0]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    outturn::jobs::release(
+        &h.db.pool,
+        job,
+        std::time::Duration::ZERO,
+        outturn::jobs::MAX_RELEASES,
+        Some(lease),
+    )
+    .await
+    .expect("release");
+
+    let (job, lease, assignment) = take_assignment(&h).await;
+    assert!(
+        assignment["held"].as_array().is_none_or(Vec::is_empty),
+        "the second was handed out: {assignment}"
+    );
+    assert_eq!(held_state(&h, &held[0]).await.0, "unknown");
+    assert_eq!(held_state(&h, &held[1]).await.0, "unsent");
+    let followups = |queue: &str| {
+        let mut kinds: Vec<String> = items(queue)
+            .iter()
+            .filter_map(|i| i["payload"]["followup"].as_str().map(str::to_string))
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let (_, queue) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    assert_eq!(followups(&queue), ["unknown", "unsent"], "{queue}");
+
+    // A runtime that skipped the second itself reports so, and is told what
+    // was already recorded; nobody is asked a second time.
+    let (status, body) = report_held(
+        &h,
+        job,
+        lease,
+        &held[1],
+        serde_json::json!({ "outcome": "refused", "message": outturn::egress::held::EARLIER_FAILED }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("did not go through"), "{body}");
+    let (_, queue) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    assert_eq!(followups(&queue), ["unknown", "unsent"], "{queue}");
+
+    finish!(h);
+}
+
+/// A request that cannot be held raises no approval and leaves no hold: one
+/// answered with nothing behind it would send nothing.
+#[tokio::test]
+async fn an_approval_is_not_raised_for_a_request_that_was_not_held() {
+    let h = harness_or_skip!();
+    let acme = h.make_workspace("Acme", "acme").await;
+    let admin = h
+        .login_as("admin@acme.example", None, Some((acme, "admin")))
+        .await;
+    let (session, job, lease) = a_turn_that_may_charge(&h, &admin).await;
+    // Postgres stores no NUL in jsonb, so the insert of this one fails.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/work/gated")
+        .header("authorization", format!("Bearer {TEST_RUNTIME_KEY}"))
+        .header(outturn::api::work::LEASE_HEADER, lease.to_string())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "session_id": session,
+                "job_id": job,
+                "method": "POST",
+                "host": "api.hollowbrook.test",
+                "path": "/charges",
+                "url": "https://api.hollowbrook.test/charges",
+                "headers": [["x-note", "\u{0}"]],
+                "body": HELD_BODY,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, body) = h.send(req).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (_, queue) = get_with_cookie(&h, "/v1/action-items", &admin).await;
+    assert!(items(&queue).is_empty(), "{queue}");
+
+    // The conversation is not left held, so the next call is asked about.
+    let (status, body) = report_refused_charge(&h, session, job, lease, HELD_BODY).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let raised: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(raised["held"], true, "{body}");
+
+    finish!(h);
+}

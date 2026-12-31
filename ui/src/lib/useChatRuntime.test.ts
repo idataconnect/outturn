@@ -8,6 +8,7 @@ import {
   replyIsRunning,
   splitAtSteers,
   turnIsRunning,
+  withAnswers,
   withQuote,
 } from './useChatRuntime'
 import type { Message, MessagePart, ToolCallRecord } from './chat'
@@ -594,5 +595,36 @@ describe('a turn resumed after an approval', () => {
       'a1',
     )
     expect(liveOf(msgs, 'a1')).toBe(false)
+  })
+})
+
+describe('held calls and the approval after them', () => {
+  const held = (id: string): ToolCallRecord => ({ id, name: 'fetch_url', action: '', gated: true })
+  const record = (approved: boolean) => ({
+    requires: 'write',
+    approved,
+    answered_by_name: 'Patti',
+  })
+
+  it('takes the answer of the first approval recorded after it, for every call of the set', () => {
+    const msgs = [
+      message({ id: 'a', role: 'assistant', metadata: { tool_calls: [held('1'), held('2')] } }),
+      message({ id: 'b', role: 'assistant', metadata: { approval: record(true) } }),
+      message({ id: 'c', role: 'assistant', metadata: { tool_calls: [held('3')] } }),
+      message({ id: 'd', role: 'assistant', metadata: { approval: record(false) } }),
+      message({ id: 'e', role: 'assistant', metadata: { tool_calls: [held('4')] } }),
+    ]
+    const calls = withAnswers(msgs).flatMap((m) => m.metadata.tool_calls ?? [])
+    expect(calls.map((c) => c.answer?.approved ?? null)).toEqual([true, true, false, null])
+    expect(calls[0].answer?.by).toBe('Patti')
+  })
+
+  it('leaves calls that were not held alone', () => {
+    const plain: ToolCallRecord = { id: 'x', name: 'read_object', action: '' }
+    const msgs = [
+      message({ id: 'a', role: 'assistant', metadata: { tool_calls: [plain] } }),
+      message({ id: 'b', role: 'assistant', metadata: { approval: record(true) } }),
+    ]
+    expect(withAnswers(msgs)[0]).toBe(msgs[0])
   })
 })

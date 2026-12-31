@@ -284,6 +284,22 @@ impl Worker {
             },
         )
         .await;
+
+        // An approval the turn raised outlives it. A card read while the turn
+        // ran shows it as still gathering, so it is given again.
+        if let Ok(Some(_)) = self
+            .actions
+            .approval_on_session(payload.workspace_id, payload.session_id)
+            .await
+        {
+            self.announce_waiting(
+                payload,
+                None,
+                "Paused: this needs somebody to approve it",
+                true,
+            )
+            .await;
+        }
     }
 
     /// Says that a turn was held, to whoever has the conversation open.
@@ -302,6 +318,19 @@ impl Worker {
     /// because a refusal that could not be announced is still a refusal and
     /// failing the job over it would retry work that is meant not to run.
     async fn announce_hold(&self, payload: &ChatTurnPayload, why: &str, resumable: bool) {
+        self.announce_waiting(payload, Some(payload.message_id), why, resumable)
+            .await
+    }
+
+    /// The same, naming the prompt whose turn was kept. `None` where no turn
+    /// was: somebody stopped it, and the approval it raised is still open.
+    async fn announce_waiting(
+        &self,
+        payload: &ChatTurnPayload,
+        parked: Option<Uuid>,
+        why: &str,
+        resumable: bool,
+    ) {
         // The approval waiting on somebody, where one is. Carried on the event so
         // a reader watching this conversation can answer it without going to find
         // a queue -- the person who triggered a hold is usually the person who can
@@ -314,8 +343,17 @@ impl Worker {
             .approval_on_session(payload.workspace_id, payload.session_id)
             .await
             .ok()
-            .flatten()
-            .map(|item| crate::gated::answerable(&item));
+            .flatten();
+        // The turn has stopped, so no more of its calls can join the approval
+        // and it can be answered. An inbox that showed it as still gathering
+        // is told to read it again. Best effort: missed, the inbox shows it as
+        // answerable on its next read.
+        if let Some(item) = &pending
+            && let Err(e) = self.actions.announce_item(item.workspace_id, item.id).await
+        {
+            tracing::warn!(item_id = %item.id, error = %e, "an approval that became answerable was not announced");
+        }
+        let pending = pending.map(|item| crate::gated::answerable(&item));
         // Or the sleep, which a person can end from the same place.
         let asleep = crate::wake::asleep(&self.pool, payload.workspace_id, payload.session_id)
             .await
@@ -328,7 +366,7 @@ impl Worker {
             "chat.held",
             serde_json::json!({
                 "message": why,
-                "message_id": payload.message_id,
+                "message_id": parked,
                 // Whether anything the reader does will start it again. A stop
                 // latches and waits for a person; a suspension lifts when the
                 // hold does.
@@ -1265,18 +1303,14 @@ impl Worker {
         let askers_hosts = crate::egress::asker_hosts(&self.pool, payload.workspace_id)
             .await
             .map_err(|e| anyhow::anyhow!("egress rules: {e}"))?;
-        let waiting: Vec<&crate::held::Held> = held
-            .iter()
-            .filter(|h| h.waiting())
-            // Matched as a rule matches, not compared as strings: a request
-            // to `books.example.com.` is the host `books.example.com` is.
-            .filter(|h| {
-                h.asker == asker
-                    || !askers_hosts
-                        .iter()
-                        .any(|r| outturn_core::egress::rule::host_matches(r, &h.host()))
-            })
-            .collect();
+        // Matched as a rule matches, not compared as strings: a request to
+        // `books.example.com.` is the host `books.example.com` is.
+        let waiting = crate::held::sendable(&held, |h| {
+            h.asker == asker
+                || !askers_hosts
+                    .iter()
+                    .any(|r| outturn_core::egress::rule::host_matches(r, &h.host()))
+        });
         let held_gates = (!waiting.is_empty()).then(|| {
             outturn_core::egress::gate::Gates::of(gates.clone())
                 .with_grants(waiting.iter().map(|h| h.grant()).collect())
@@ -1770,6 +1804,17 @@ impl Worker {
             // stopped.
             self.announce_hold(&payload, "Paused: this needs somebody to approve it", true)
                 .await;
+        } else if stopped && reply.awaiting_approval {
+            // Stopped after raising an approval, which is still open and can
+            // now be answered. A card or an inbox read while the turn ran shows
+            // it as still gathering, so both are given it again, whole.
+            self.announce_waiting(
+                &payload,
+                None,
+                "Paused: this needs somebody to approve it",
+                true,
+            )
+            .await;
         }
 
         // A conversation that has had a turn and still has no name gets one

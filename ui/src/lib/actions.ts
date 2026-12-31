@@ -1,4 +1,5 @@
 import { api } from './api'
+import type { FieldMoney } from './money'
 
 /**
  * Something waiting for a person to do something about it.
@@ -66,6 +67,26 @@ export function countActionItems() {
  */
 export type FollowUp = 'unsent' | 'unknown'
 
+/** One field an approval binds, and the value the request gave it. */
+export type Bound = { field: string; value: unknown }
+
+/** Another request held under the same approval, as the API describes it in
+ *  the item's `also`: every gated call a turn makes is answered together. */
+export type AlsoRequest = {
+  method?: string | null
+  host?: string | null
+  path?: string | null
+  binds?: Bound[] | null
+  money?: FieldMoney | null
+}
+
+/** Every request an approval covers, in the order they were made: the first is
+ *  described by the item itself, the rest by its `also`. */
+export function requestsOf(item: ActionItem): AlsoRequest[] {
+  const also = item.payload.also
+  return [item.payload as AlsoRequest, ...(Array.isArray(also) ? (also as AlsoRequest[]) : [])]
+}
+
 export function followUpOf(item: ActionItem): FollowUp | null {
   const f = item.payload.followup
   return f === 'unsent' || f === 'unknown' ? f : null
@@ -83,13 +104,16 @@ export function markFollowUpDone(itemId: string) {
 
 export function answerApproval(
   itemId: string,
-  input: { approved: boolean; note?: string },
+  /** `requests` is how many the person was shown. The API refuses an answer to
+   *  a different number than the approval covers. */
+  input: { approved: boolean; note?: string; requests?: number },
 ) {
   return api<{ resumed: number }>(`/v1/approvals/${itemId}/answer`, {
     method: 'POST',
     body: JSON.stringify({
       approved: input.approved,
       note: input.note,
+      requests: input.requests,
     }),
   })
 }

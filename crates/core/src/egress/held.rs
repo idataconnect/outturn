@@ -42,7 +42,25 @@ pub struct HeldCall {
     pub tool_call_id: Option<String>,
     /// Who said yes, as the model is told it.
     pub approved_by: String,
+    /// The approval it was held under. Requests approved together are sent in
+    /// the order they were made, and once one of them does not go through the
+    /// rest of that approval are not sent (`succeeded`). Absent from an API
+    /// that held one request per approval, where each stands alone.
+    #[serde(default)]
+    pub item_id: Option<Uuid>,
 }
+
+/// Whether a send went through: answered, with a status below 400. Anything
+/// else stops the requests approved together with it that come after it, since
+/// they were asked for as one piece of work and the rest may depend on it.
+pub fn succeeded(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Answered { status, .. } if *status < 400)
+}
+
+/// Why a request approved together with others was not sent: one before it
+/// did not go through.
+pub const EARLIER_FAILED: &str =
+    "it was approved together with an earlier request that did not go through, so it was not sent";
 
 /// What became of a held request a runtime tried to send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +178,42 @@ mod tests {
         assert_eq!(wire["message"], "connection refused");
         let back: Report = serde_json::from_value(wire).unwrap();
         assert_eq!(back.outcome, report.outcome);
+    }
+
+    #[test]
+    fn only_an_answer_below_400_counts_as_going_through() {
+        let answered = |status| Outcome::Answered {
+            status,
+            headers: vec![],
+            body: String::new(),
+            truncated: false,
+        };
+        assert!(succeeded(&answered(200)));
+        assert!(succeeded(&answered(304)));
+        assert!(!succeeded(&answered(400)));
+        assert!(!succeeded(&answered(502)));
+        assert!(!succeeded(&Outcome::NeverSent {
+            message: "refused".into()
+        }));
+        assert!(!succeeded(&Outcome::NoAnswer {
+            message: "reset".into()
+        }));
+    }
+
+    #[test]
+    fn a_call_from_an_older_api_names_no_approval() {
+        let call: HeldCall = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(),
+            "method": "POST",
+            "url": "https://pay.example.com/charges",
+            "headers": [],
+            "body": null,
+            "operation": null,
+            "tool_call_id": null,
+            "approved_by": "Dana Reyes",
+        }))
+        .unwrap();
+        assert_eq!(call.item_id, None);
     }
 
     #[test]

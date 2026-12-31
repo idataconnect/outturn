@@ -167,7 +167,12 @@ pub(crate) async fn cancel_for_session(
 
 #[async_trait]
 impl ActionStore for PostgresActionStore {
-    async fn raise(&self, workspace_id: Uuid, item: NewItem) -> Result<Uuid, ActionError> {
+    async fn raise_holding(
+        &self,
+        workspace_id: Uuid,
+        item: NewItem,
+        held: Option<crate::held::NewHeld>,
+    ) -> Result<Uuid, ActionError> {
         validate(&item)?;
         let targets = dedupe_targets(&item.targets);
 
@@ -191,6 +196,11 @@ impl ActionStore for PostgresActionStore {
         .map_err(internal)?;
 
         insert_targets(&mut tx, workspace_id, id, &targets).await?;
+        if let Some(held) = held {
+            crate::held::hold(&mut *tx, id, held)
+                .await
+                .map_err(internal)?;
+        }
 
         // Announced inside the transaction: pg_notify is transactional, so a
         // rollback takes the announcement with it and nobody is woken for an
@@ -492,6 +502,61 @@ impl ActionStore for PostgresActionStore {
         .await
         .map_err(internal)?;
         Ok(count)
+    }
+
+    async fn announce_item(&self, workspace_id: Uuid, item_id: Uuid) -> Result<(), ActionError> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let targets = targets_of(&mut conn, workspace_id, item_id).await?;
+        announce(
+            &mut conn,
+            workspace_id,
+            &Delivery::Targeted {
+                item_ids: vec![item_id],
+                targets,
+            },
+        )
+        .await
+    }
+
+    async fn join_approval(
+        &self,
+        workspace_id: Uuid,
+        item_id: Uuid,
+        entry: serde_json::Value,
+        held: crate::held::NewHeld,
+    ) -> Result<bool, ActionError> {
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let updated = sqlx::query(
+            "update action_items \
+             set payload = jsonb_set(payload, '{also}', \
+                                     coalesce(payload->'also', '[]'::jsonb) || jsonb_build_array($3::jsonb)) \
+             where workspace_id = $1 and id = $2 and state = 'pending'",
+        )
+        .bind(workspace_id)
+        .bind(item_id)
+        .bind(&entry)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(false);
+        }
+        crate::held::hold(&mut *tx, item_id, held)
+            .await
+            .map_err(internal)?;
+        let targets = targets_of(&mut tx, workspace_id, item_id).await?;
+        announce(
+            &mut tx,
+            workspace_id,
+            &Delivery::Targeted {
+                item_ids: vec![item_id],
+                targets,
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
     }
 
     async fn approval_on_session(

@@ -56,6 +56,9 @@ export type ToolCallRecord = {
   /** Held until somebody approves it. Not a failure: the conversation pauses
    *  and carries on once it is answered. */
   gated?: boolean
+  /** What somebody decided about a held call, from the approval recorded
+   *  after it. Worked out in the browser (`withAnswers`), never stored. */
+  answer?: { approved: boolean; by?: string | null }
 }
 
 /** One piece of a reply, in the order it was produced. A call names the tool
@@ -168,6 +171,8 @@ export type Message = {
     approval?: {
       requires: string
       approved: boolean
+      /** How many requests it answered: more than one for an approval set. */
+      requests?: number
       answered_by?: string | null
       answered_by_name?: string | null
       note?: string | null

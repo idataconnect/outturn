@@ -302,7 +302,7 @@ impl AgentHost {
                     // person approves is what is later sent -- see
                     // `outturn_core::egress::held`. The idempotency key the host
                     // added is part of it, so the send is the same write.
-                    let pending = on_gated(GatedRequest {
+                    let relayed = on_gated(GatedRequest {
                         method: sent.method.clone(),
                         host: sent.host.clone(),
                         path: sent.path.clone(),
@@ -312,7 +312,7 @@ impl AgentHost {
                         operation: sent.operation.clone(),
                     })
                     .await;
-                    if pending {
+                    if relayed != super::Relayed::NotAsked {
                         // The turn winds down at its next round boundary, on the
                         // same flag a stop uses -- which is the only place
                         // stopping is safe, because a tool that has started has
@@ -336,6 +336,17 @@ impl AgentHost {
                         // which finds them again to put the answer in their
                         // place once somebody approves. Rewording it here alone
                         // would leave the refusal standing after the call went.
+                        if relayed == super::Relayed::NotHeld {
+                            // Not marked as gated: nothing holds it, so no
+                            // answer will ever be put in its place, and the
+                            // instruction not to retry would be wrong.
+                            return Err(format!(
+                                "{refusal}. It was not sent: another request in this \
+                                 conversation is already waiting for approval, and this one \
+                                 could not be asked about with it. Make this call again once \
+                                 that one is answered."
+                            ));
+                        }
                         return Err(format!(
                             "{refusal}. Somebody has been asked to approve it, \
                              and this conversation will pause until they answer. \
