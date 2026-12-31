@@ -1994,9 +1994,9 @@ dependencies = [
 
 [[package]]
 name = "orion"
-version = "0.17.16"
+version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be0ab36a035b13899701dd991f918616c31694c9219908807ee56d6562c60568"
+checksum = "84f0aada8804ae528b6e68c4b3c255d41a6ed3d6dfbc4e0d5e90c3af728dbbb6"
 dependencies = [
  "cmov",
  "fiat-crypto",
@@ -2191,9 +2191,9 @@ dependencies = [
 
 [[package]]
 name = "pasetors"
-version = "0.7.8"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e838401fb2873bad417e6a03179014c748746f67311cb7317ab14fc0881fa9f0"
+checksum = "cd89b0e32b06d65ed112eacd423985ed03e2fbe7feb0aa86448690db01d90a0b"
 dependencies = [
  "ct-codecs",
  "ed25519-compact",

@@ -58,7 +58,7 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
 wasmtime-wasi = "52.0.1"
 anyhow = "1"
 rpassword = "7.5.4"
-pasetors = { version = "0.7", features = ["paserk"] }
+pasetors = { version = "0.8", features = ["paserk"] }
 ed25519-dalek = "3.0.0"
 rand = "0.10.3"
 thiserror = "2"
