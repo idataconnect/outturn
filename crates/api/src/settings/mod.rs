@@ -347,6 +347,59 @@ fn settings() -> Vec<Setting> {
             delegated_by: None,
         },
         Setting {
+            key: outturn_core::caps::WORKSPACE_KEY,
+            label: "Daily tokens per workspace",
+            description: "How many tokens a workspace may use in a day, UTC: \
+                          input, output and cache writes. Past it, conversations \
+                          are held until midnight UTC. Zero means no cap.",
+            kind: Kind::Integer {
+                min: 0,
+                max: 1 << 50,
+            },
+            default: serde_json::json!(0),
+            owner: Owner::OperatorOnly,
+            per_model: false,
+            delegated_by: Some(("daily_tokens_set_by", "workspace")),
+        },
+        Setting {
+            key: "daily_tokens_set_by",
+            label: "Who sets daily tokens per workspace",
+            description: "Whether each workspace's daily token cap is set by the \
+                          operator, or by the workspace's own admins.",
+            kind: Kind::Choice {
+                options: &[
+                    ChoiceOption {
+                        value: "operator",
+                        label: "The operator",
+                    },
+                    ChoiceOption {
+                        value: "workspace",
+                        label: "Each workspace's admins",
+                    },
+                ],
+            },
+            default: serde_json::json!("operator"),
+            owner: Owner::OperatorOnly,
+            per_model: false,
+            delegated_by: None,
+        },
+        Setting {
+            key: outturn_core::caps::AGENT_KEY,
+            label: "Daily tokens per agent",
+            description: "How many tokens one agent may use in a day, UTC: \
+                          input, output and cache writes. Past it, the agent's \
+                          conversations are held until midnight UTC. Zero means \
+                          no cap.",
+            kind: Kind::Integer {
+                min: 0,
+                max: 1 << 50,
+            },
+            default: serde_json::json!(0),
+            owner: Owner::WorkspaceOverridable,
+            per_model: false,
+            delegated_by: None,
+        },
+        Setting {
             key: "context_budget",
             label: "Conversation size sent to the model",
             description: "How much of a conversation is sent to the model, in bytes. \

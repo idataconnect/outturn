@@ -3,7 +3,7 @@
 How defaults cascade from the operator to workspaces to agents, and who may
 change what. Built: the catalog is `crates/api/src/settings/mod.rs`, the rows are
 `setting_overrides`, and the walk is `SettingsStore::resolve`, called once per
-turn in `prepare_turn`. It holds thirteen settings, listed under
+turn in `prepare_turn`. It holds sixteen settings, listed under
 [What is in it](#what-is-in-it).
 
 Settings that only mean something to a model -- `temperature`,
@@ -75,17 +75,21 @@ A deployment may also hand an operator-only setting to workspaces, where who
 should set it depends on how the deployment is sold: `Setting::delegated_by`
 names the operator-only setting that does it and the value that means yes.
 While it says yes, the setting is workspace-overridable -- per workspace,
-never per agent. The storage quota is the one (`max_stored_bytes`, handed
-over by `stored_bytes_set_by`; see [storage-quota.md](storage-quota.md)). The
+never per agent. There are two: the storage quota (`max_stored_bytes`, handed
+over by `stored_bytes_set_by`; see [storage-quota.md](storage-quota.md)) and a
+workspace's daily token cap (`workspace_daily_tokens`, handed over by
+`daily_tokens_set_by`; see [usage.md](usage.md#daily-caps)). The
 operator also sets any setting for one workspace, including one it keeps to
 itself, at `PUT /v1/workspaces/{id}/settings/{key}`.
 
 - Every setting in the catalog today, by who may override it:
   - workspace-overridable: temperature, reasoning effort, file access for both
     scopes, new-host approval, model calls per turn, file writes per turn,
-    context budget and session naming;
+    context budget, session naming and an agent's daily token cap;
   - operator-only: storage (`max_stored_bytes`, unless handed to workspaces)
-    and who sets storage (`stored_bytes_set_by`);
+    and who sets storage (`stored_bytes_set_by`); a workspace's daily token cap
+    (`workspace_daily_tokens`, unless handed to workspaces) and who sets it
+    (`daily_tokens_set_by`);
   - operator ceilings: dictation and auto-approval (`auto_approve_max_risk`).
 - Model routing: operator-only. The operator certified a workflow against a
   model and pays for it; a workspace switching models breaks both. A workspace that
@@ -137,6 +141,9 @@ per agent too.
 | `max_written_bytes` | File writes per turn | 1 GiB | 0 to 1 TiB, in bytes; zero is no limit |
 | `max_stored_bytes` | Storage | 0, no limit | 0 to 1 PiB, in bytes; per workspace only; operator-only unless handed over |
 | `stored_bytes_set_by` | Who sets storage | `operator` | `operator`, `workspace`; operator-only |
+| `workspace_daily_tokens` | Daily tokens per workspace | 0, no cap | 0 to 2^50; per workspace only; operator-only unless handed over |
+| `daily_tokens_set_by` | Who sets daily tokens per workspace | `operator` | `operator`, `workspace`; operator-only |
+| `agent_daily_tokens` | Daily tokens per agent | 0, no cap | 0 to 2^50 |
 | `context_budget` | Conversation size sent to the model | 400,000 bytes, or two bytes a token of the model's window where less | 1,000 to 100,000,000 bytes; at most two bytes a token of the window |
 | `session_naming` | When to name a conversation | `after_first_turn` | `after_message`, `after_first_turn`, `after_second_turn` |
 | `dictation` | Dictation | `on` | `off`, `on`; an operator ceiling, per workspace only |
@@ -215,6 +222,29 @@ to each workspace's admins. See [storage-quota.md](storage-quota.md).
 Whether each workspace's storage quota is set by the operator -- by hand, or
 from whatever sells the plan -- or by the workspace's own admins, for a
 deployment that sells storage by use. Operator-only.
+
+### Daily tokens per workspace {#workspace_daily_tokens}
+
+How many tokens a workspace may use in a day, UTC: input, output and cache
+writes, across all its agents. Cache reads are not counted. When the cap is
+reached, answers already being written finish and the workspace's conversations
+are held; they carry on by themselves at midnight UTC, or soon after the cap is
+raised above what has been used. Set by the operator, for every workspace or for
+one, unless *Who sets daily tokens per workspace* hands it to each workspace's
+admins. Zero is no cap. See [usage.md](usage.md#daily-caps).
+
+### Who sets daily tokens per workspace {#daily_tokens_set_by}
+
+Whether each workspace's daily token cap is set by the operator, or by the
+workspace's own admins. Operator-only.
+
+### Daily tokens per agent {#agent_daily_tokens}
+
+How many tokens one agent may use in a day, UTC, across all its conversations,
+counted as for a workspace. Set for a workspace, it is the cap each of its
+agents gets; set for an agent, that agent's own. It applies beside the
+workspace's cap, not in place of it. When it is reached only that agent's
+conversations are held. Zero is no cap. See [usage.md](usage.md#daily-caps).
 
 ### Conversation size sent to the model {#context_budget}
 
