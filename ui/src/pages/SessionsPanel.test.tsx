@@ -68,13 +68,13 @@ vi.mock('@assistant-ui/react', () => ({
 vi.mock('../components/Thread', () => ({
   default: ({
     focusRequest,
-    takeAttachments,
+    takeAttachmentsRef,
   }: {
     focusRequest?: number
-    takeAttachments?: { current: (() => string) | null }
+    takeAttachmentsRef?: { current: (() => string) | null }
   }) => {
     // The composer fills this; the page is supposed to hand it to the runtime.
-    if (takeAttachments) takeAttachments.current = () => '[image: session/a.png]'
+    if (takeAttachmentsRef) takeAttachmentsRef.current = () => '[image: session/a.png]'
     return (
       <div data-testid="thread" data-focus-request={focusRequest}>
         thread
