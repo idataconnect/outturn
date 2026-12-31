@@ -739,7 +739,7 @@ export default function Thread({
   focusRequest = 0,
   sessionId,
   onStoredChange,
-  takeAttachments,
+  takeAttachmentsRef,
   skills = [],
   onRetry,
   newSessionHref,
@@ -765,7 +765,7 @@ export default function Thread({
   /** Filled with a function the runtime calls at send, to collect what this
    *  composer has attached. Held by the page because the runtime is created
    *  there, while the attachments live here with the composer that made them. */
-  takeAttachments?: React.MutableRefObject<(() => string) | null>
+  takeAttachmentsRef?: React.MutableRefObject<(() => string) | null>
   /** Loads the page before the oldest message shown; absent when there is none. */
   onLoadEarlier?: () => void
   loadingEarlier?: boolean
@@ -854,8 +854,8 @@ export default function Thread({
   // without anyone having to type the name out. Handed to the runtime rather
   // than called here, because the composer's submit goes through it.
   useEffect(() => {
-    if (!takeAttachments) return
-    takeAttachments.current = () => {
+    if (!takeAttachmentsRef) return
+    takeAttachmentsRef.current = () => {
       // Named by what it is, because the two are read differently at the
       // other end: `describe_image` takes an image, and anything else is a
       // file the agent opens with whatever its skills give it. A PDF
@@ -874,9 +874,9 @@ export default function Thread({
       return references
     }
     return () => {
-      if (takeAttachments) takeAttachments.current = null
+      if (takeAttachmentsRef) takeAttachmentsRef.current = null
     }
-  }, [attached, takeAttachments])
+  }, [attached, takeAttachmentsRef])
 
   async function removeAttachment(image: Attachment) {
     setAttached((current) => current.filter((a) => a.path !== image.path))

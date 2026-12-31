@@ -232,7 +232,7 @@ impl LlmProvider for BedrockProvider {
         let mut state = AnthropicStream::new();
         Ok(Box::pin(anthropic_events(bytes).filter_map(move |event| {
             let chunk = match event {
-                Ok(value) => state.event(&value).map(Ok),
+                Ok(value) => state.read(&value),
                 Err(e) => Some(Err(e)),
             };
             std::future::ready(chunk)

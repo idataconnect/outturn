@@ -281,13 +281,7 @@ impl AgentRunner {
                 .collect(),
             skill_files: options.skill_files,
             egress: options.egress,
-            limits: wasmtime::StoreLimitsBuilder::new()
-                .memory_size(GUEST_MEMORY_LIMIT)
-                // One instance and a handful of tables is what a component
-                // needs; more is a guest doing something it need not.
-                .instances(8)
-                .tables(64)
-                .build(),
+            limits: guest_limits(),
             admission: options.admission,
             renderer_url: options.renderer_url,
             open_writers: 0,
@@ -505,6 +499,67 @@ impl AgentRunner {
                 .cloned()
                 .collect(),
         })
+    }
+}
+
+/// What one turn's guest may grow to: `GUEST_MEMORY_LIMIT` of linear memory,
+/// and the instances and tables a component needs. Applied through
+/// `Store::limiter` in `run`.
+fn guest_limits() -> wasmtime::StoreLimits {
+    wasmtime::StoreLimitsBuilder::new()
+        .memory_size(GUEST_MEMORY_LIMIT)
+        // One instance and a handful of tables is what a component
+        // needs; more is a guest doing something it need not.
+        .instances(8)
+        .tables(64)
+        .build()
+}
+
+#[cfg(test)]
+mod memory_cap {
+    use super::*;
+
+    const PAGE: usize = 64 * 1024;
+
+    /// A guest may grow its memory to `GUEST_MEMORY_LIMIT` and no further.
+    ///
+    /// Run on the runner's own engine with the limits a turn gets, so a
+    /// wasmtime upgrade that changes how a limiter is consulted fails here
+    /// rather than in a pod. The guest is a core module with one page of
+    /// memory and an export that calls `memory.grow`, which returns -1 when
+    /// the limiter refuses.
+    #[test]
+    fn a_guest_cannot_grow_memory_past_the_cap() {
+        let runner = AgentRunner::new().expect("runner");
+        let module = wasmtime::Module::new(
+            &runner.engine,
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "grow") (param i32) (result i32)
+                    (memory.grow (local.get 0))))"#,
+        )
+        .expect("module");
+        let mut store = wasmtime::Store::new(&runner.engine, guest_limits());
+        store.limiter(|limits| limits);
+        store.set_fuel(u64::MAX).expect("fuel");
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).expect("instance");
+        let grow = instance
+            .get_typed_func::<i32, i32>(&mut store, "grow")
+            .expect("grow");
+
+        let pages_to_cap = (GUEST_MEMORY_LIMIT / PAGE - 1) as i32;
+        assert_eq!(
+            grow.call(&mut store, pages_to_cap).expect("call"),
+            1,
+            "growing to exactly the cap should succeed, returning the old size in pages"
+        );
+        assert_eq!(
+            grow.call(&mut store, 1).expect("call"),
+            -1,
+            "growing one page past the cap should be refused"
+        );
+        let memory = instance.get_memory(&mut store, "memory").expect("memory");
+        assert_eq!(memory.data_size(&store), GUEST_MEMORY_LIMIT);
     }
 }
 
