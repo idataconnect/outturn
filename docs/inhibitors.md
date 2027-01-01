@@ -431,6 +431,10 @@ every conversation that met the cap waiting for a person to restart it each
 morning. `suspended` on the turn's result is what tells the two apart, as
 `awaiting_approval` does for an approval.
 
+`chat.held` and the transcript read both carry `capped_only`: whether caps are
+all that holds the conversation. The page then says it continues once more
+tokens are available, which would be untrue with another hold beside the cap's.
+
 A loop in the API lifts the hold, every few seconds, once the cap is no longer
 reached: the day is over, the cap was raised or removed, or calls in flight cost
 less than was set aside for them. Nobody is watching when it does, so it can

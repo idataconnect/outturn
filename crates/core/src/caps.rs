@@ -19,7 +19,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::inhibitor::{Scope, Strength};
+use crate::inhibitor::{Inhibitor, Scope, Strength};
 use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent};
 use crate::model_settings::{PLATFORM_WORKSPACE, RUNNING_VERSION};
 use crate::time::{SignedDuration, Timestamp};
@@ -610,6 +610,12 @@ async fn lift_if_over(
         "a daily token cap's hold was lifted"
     );
     Ok(true)
+}
+
+/// Whether daily token caps are all that holds a piece of work, so that it
+/// carries on once there are tokens again. False where nothing holds it.
+pub fn only_caps(holds: &[Inhibitor]) -> bool {
+    !holds.is_empty() && holds.iter().all(|hold| hold.held_by == HOLDER)
 }
 
 /// What a cap's hold says, for a conversation with a turn parked under it;

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, NetworkError } from './api'
 import { loadHistory, pollEvents } from './chat'
+import { heldEnding } from './heldEnding'
 import { useChatRuntime } from './useChatRuntime'
 
 // What the hook handed the runtime last: the messages the thread would draw.
@@ -136,5 +137,60 @@ describe('earlier messages', () => {
     const { result } = renderHook(() => useChatRuntime('s1'))
     await act(async () => {})
     expect(result.current.loadEarlier).toBeUndefined()
+  })
+})
+
+describe('the line over a held conversation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  const capped =
+    'The daily token cap for this workspace is reached: 535 tokens used today, of 500 allowed. ' +
+    'It lifts at 00:00 UTC on Friday 1 January'
+  const tokens = ' \u2014 it will automatically continue once more tokens are available.'
+  const sorted = ' \u2014 it will carry on by itself once this is sorted.'
+
+  async function line() {
+    const { result } = renderHook(() => useChatRuntime('s1'))
+    await vi.waitFor(() => expect(result.current.held).not.toBeNull())
+    const held = result.current.held!
+    return held.message + heldEnding(held)
+  }
+
+  // The same message either way: the ending follows the flag, not the words.
+  it.each([
+    [true, tokens],
+    [false, sorted],
+  ])('ends by what holds it when the hold arrives live (caps only: %s)', async (only, ending) => {
+    vi.mocked(loadHistory).mockResolvedValue(history as never)
+    vi.mocked(pollEvents)
+      .mockResolvedValueOnce({
+        cursor: 'c2',
+        events: [
+          {
+            id: 'e1',
+            kind: 'chat.held',
+            payload: { message: capped, resumable: true, approval: null, asleep: null, capped_only: only },
+          },
+        ],
+      } as never)
+      .mockImplementation(() => new Promise(() => {}))
+    expect(await line()).toBe(capped + ending)
+  })
+
+  it.each([
+    [true, tokens],
+    [false, sorted],
+  ])('ends the same way after a reload (caps only: %s)', async (only, ending) => {
+    vi.mocked(loadHistory).mockResolvedValue({ ...history, capped, capped_only: only } as never)
+    vi.mocked(pollEvents).mockImplementation(() => new Promise(() => {}))
+    expect(await line()).toBe(capped + ending)
+  })
+
+  it('says to answer an approval, and to send a message after a stop', () => {
+    const hold = { message: 'm', resumable: true, cappedOnly: true }
+    expect(heldEnding({ ...hold, approval: {} as never })).toMatch(/as soon as somebody answers/)
+    expect(heldEnding({ ...hold, resumable: false })).toMatch(/send a message/)
   })
 })

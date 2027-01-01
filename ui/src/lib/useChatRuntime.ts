@@ -690,7 +690,7 @@ function writtenSoFar(bytes: number, since: number): string {
 }
 
 /** Why a conversation is not running, when something is holding it. */
-type Held = {
+export type Held = {
   message: string
   resumable: boolean
   /** The approval waiting on somebody, where the hold is one. Absent for a
@@ -699,6 +699,8 @@ type Held = {
   /** The sleep, where the hold is one: the agent asked for it, and a person
    *  can end it early. */
   asleep?: Asleep
+  /** Whether daily token caps are all that holds it. */
+  cappedOnly?: boolean
 }
 
 export function useChatRuntime(
@@ -911,6 +913,12 @@ export function useChatRuntime(
         })
       } else if (history.asleep) {
         setHeld({ message: 'Asleep', resumable: true, asleep: history.asleep })
+      } else if (history.capped) {
+        setHeld({
+          message: history.capped,
+          resumable: true,
+          cappedOnly: history.capped_only ?? false,
+        })
       } else {
         setHeld(null)
       }
@@ -1303,17 +1311,19 @@ export function useChatRuntime(
           // something broke.
           const holding = result.events.find((e) => e.kind === 'chat.held')
           if (holding) {
-            const { message, resumable, approval, asleep } = holding.payload as {
+            const { message, resumable, approval, asleep, capped_only } = holding.payload as {
               message: string
               resumable: boolean
               approval?: PendingApproval
               asleep?: Asleep | null
+              capped_only?: boolean
             }
             setHeld({
               message,
               resumable,
               approval: approval ?? undefined,
               asleep: asleep ?? undefined,
+              cappedOnly: capped_only ?? false,
             })
             const { message_id } = holding.payload as { message_id?: string }
             if (message_id) setMessages((prev) => promptIsParked(prev, message_id))

@@ -362,6 +362,13 @@ impl Worker {
             .await
             .ok()
             .flatten();
+        // Or only daily token caps, which the reader is told by when it will
+        // continue. Read from the holds, since `why` is words.
+        let capped_only = self
+            .inhibitors
+            .covering(payload.workspace_id, payload.agent_id, payload.session_id)
+            .await
+            .is_ok_and(|holds| outturn_core::caps::only_caps(&holds));
 
         self.tell(
             payload.workspace_id,
@@ -376,6 +383,7 @@ impl Worker {
                 "resumable": resumable,
                 "approval": pending,
                 "asleep": asleep,
+                "capped_only": capped_only,
             }),
         )
         .await;

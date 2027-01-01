@@ -168,6 +168,10 @@ pub struct History {
     /// parked under one: which cap was reached, and when it lifts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capped: Option<String>,
+    /// Whether caps are all that holds it (`caps::only_caps`), so a reader can
+    /// be told it continues once there are tokens. As on `chat.held`.
+    #[serde(default)]
+    pub capped_only: bool,
 }
 
 /// How a message reaches a turn that is already running.
