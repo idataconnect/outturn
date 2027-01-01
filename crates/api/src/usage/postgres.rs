@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use outturn_core::time::Timestamp;
 use sqlx::AssertSqlSafe;
@@ -10,18 +12,143 @@ use super::{
     UsageSummary, UsageTotals,
 };
 
+/// How long a ledger insert may take, and how long the export waits for one.
+///
+/// The export pages by id, and an id is generated before its row commits. A
+/// reader whose cursor passed an id that had not committed yet would never see
+/// that row. So the export leaves out ids younger than `settling_delay`, and
+/// an insert is stopped long before its id reaches that age.
+///
+/// `transaction_timeout` starts in Postgres before the id is generated, so a
+/// commit begins at most that long after the id was made. Two things are not
+/// bounded by it, and the rest of the delay is there to cover them:
+///
+/// - The commit itself. Postgres stops both of its timeouts before it writes
+///   the commit, so a commit waiting on a slow disk or a synchronous standby
+///   takes as long as it takes. Checked on Postgres 18 with a standby that
+///   never answered: neither timeout ended the wait.
+/// - Clock differences between API pods. One pod's clock dates the id and
+///   another's decides whether it is old enough.
+///
+/// The assumption is that these two together stay under `settling_delay` less
+/// `transaction_timeout`, which is 56 seconds by default. A row that breaks it
+/// can be skipped by a reader following the live end.
+#[derive(Debug, Clone)]
+pub struct LedgerTiming {
+    /// The age at which the export returns a row.
+    pub settling_delay: Duration,
+    /// Postgres's limit on the insert statement.
+    pub statement_timeout: Duration,
+    /// Postgres's limit on the transaction, up to the start of its commit. It
+    /// ends a transaction whose client stopped answering, and one whose commit
+    /// was delayed on the network, neither of which `statement_timeout` does.
+    pub transaction_timeout: Duration,
+    /// This side's limit on a whole attempt, waiting for a connection included.
+    /// Longer than Postgres's limits, so Postgres normally answers first.
+    pub attempt_timeout: Duration,
+    /// How long to wait before each attempt after the first. Its length is the
+    /// number of retries.
+    pub retry_waits: Vec<Duration>,
+}
+
+impl Default for LedgerTiming {
+    fn default() -> Self {
+        Self {
+            settling_delay: Duration::from_secs(60),
+            statement_timeout: Duration::from_secs(3),
+            transaction_timeout: Duration::from_secs(4),
+            attempt_timeout: Duration::from_secs(5),
+            retry_waits: vec![Duration::from_millis(250), Duration::from_secs(1)],
+        }
+    }
+}
+
 pub struct PostgresUsageStore {
     pool: PgPool,
+    timing: LedgerTiming,
 }
 
 impl PostgresUsageStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::with_timing(pool, LedgerTiming::default())
+    }
+
+    /// A store with limits of the caller's choosing, for tests.
+    pub fn with_timing(pool: PgPool, timing: LedgerTiming) -> Self {
+        Self { pool, timing }
+    }
+
+    /// One attempt at writing a row, with an id of its own.
+    async fn insert(&self, e: &RecordUsage) -> Result<(), sqlx::Error> {
+        let mut tx = self
+            .pool
+            .begin_with(AssertSqlSafe(format!(
+                "begin; set local statement_timeout = {}; set local transaction_timeout = {}",
+                self.timing.statement_timeout.as_millis(),
+                self.timing.transaction_timeout.as_millis(),
+            )))
+            .await?;
+        // Generated here, with a connection in hand and Postgres already
+        // timing the transaction, so the id is never older than the timeout
+        // when the commit starts.
+        let id = Uuid::now_v7();
+        let written = sqlx::query(
+            "insert into usage_ledger \
+                 (workspace_id, id, agent_id, session_id, user_id, account, reply_id, job_id, \
+                  round, traffic_type, endpoint, model, credential_owner, fallback, \
+                  prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, \
+                  reasoning_tokens, usage_source, provider_usage, service_tier, call_key) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
+                     $15, $16, $17, $18, $19, $20, $21, $22, $23) \
+             on conflict (workspace_id, call_key) do nothing",
+        )
+        .bind(e.workspace_id)
+        .bind(id)
+        .bind(e.agent_id)
+        .bind(e.session_id)
+        .bind(e.user_id)
+        .bind(&e.account)
+        .bind(e.reply_id)
+        .bind(e.job_id)
+        .bind(e.round)
+        .bind(&e.traffic_type)
+        .bind(&e.endpoint)
+        .bind(&e.model)
+        .bind(&e.credential_owner)
+        .bind(&e.fallback)
+        .bind(e.prompt_tokens)
+        .bind(e.completion_tokens)
+        .bind(e.cache_read_tokens)
+        .bind(e.cache_write_tokens)
+        .bind(e.reasoning_tokens)
+        .bind(e.usage_source.as_str())
+        .bind(&e.provider_usage)
+        .bind(&e.service_tier)
+        .bind(e.call_key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if written.rows_affected() == 0 {
+            tracing::info!(
+                workspace_id = %e.workspace_id,
+                call_key = %e.call_key,
+                "this model call was already in the usage ledger"
+            );
+        }
+        Ok(())
     }
 }
 
 fn internal(e: sqlx::Error) -> UsageError {
     UsageError::Internal(e.to_string())
+}
+
+/// The lowest id that is still too young to export at `now`: the first UUIDv7
+/// of the millisecond `delay` ago. Every id below it is older than the delay.
+fn first_unsettled_id(now: Timestamp, delay: Duration) -> Uuid {
+    let now = u64::try_from(now.unix_micros() / 1000).unwrap_or(0);
+    let delay = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    uuid::Builder::from_unix_timestamp_millis(now.saturating_sub(delay), &[0; 10]).into_uuid()
 }
 
 fn read_entry(row: &sqlx::postgres::PgRow) -> UsageEntry {
@@ -222,41 +349,33 @@ impl PostgresUsageStore {
 #[async_trait]
 impl UsageStore for PostgresUsageStore {
     async fn record(&self, e: RecordUsage) -> Result<(), UsageError> {
-        sqlx::query(
-            "insert into usage_ledger \
-                 (workspace_id, id, agent_id, session_id, user_id, account, reply_id, job_id, \
-                  round, traffic_type, endpoint, model, credential_owner, fallback, \
-                  prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, \
-                  reasoning_tokens, usage_source, provider_usage, service_tier) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-                     $15, $16, $17, $18, $19, $20, $21, $22)",
-        )
-        .bind(e.workspace_id)
-        .bind(Uuid::now_v7())
-        .bind(e.agent_id)
-        .bind(e.session_id)
-        .bind(e.user_id)
-        .bind(e.account)
-        .bind(e.reply_id)
-        .bind(e.job_id)
-        .bind(e.round)
-        .bind(e.traffic_type)
-        .bind(e.endpoint)
-        .bind(e.model)
-        .bind(e.credential_owner)
-        .bind(e.fallback)
-        .bind(e.prompt_tokens)
-        .bind(e.completion_tokens)
-        .bind(e.cache_read_tokens)
-        .bind(e.cache_write_tokens)
-        .bind(e.reasoning_tokens)
-        .bind(e.usage_source.as_str())
-        .bind(e.provider_usage)
-        .bind(e.service_tier)
-        .execute(&self.pool)
-        .await
-        .map_err(internal)?;
-        Ok(())
+        let mut waits = self.timing.retry_waits.iter();
+        loop {
+            let limit = self.timing.attempt_timeout;
+            let error = match tokio::time::timeout(limit, self.insert(&e)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => internal(error),
+                Err(_) => UsageError::Internal(format!("no answer from Postgres in {limit:?}")),
+            };
+            let Some(wait) = waits.next() else {
+                // An attempt that got no answer may still commit, so the log
+                // line says to look for the key before adding the row by hand.
+                tracing::error!(
+                    error = %error,
+                    row = %serde_json::to_string(&e).unwrap_or_else(|_| format!("{e:?}")),
+                    "could not write a usage ledger row; add it by hand unless its call_key \
+                     is in the ledger"
+                );
+                return Err(error);
+            };
+            tracing::warn!(
+                workspace_id = %e.workspace_id,
+                call_key = %e.call_key,
+                error = %error,
+                "a usage ledger insert failed; trying again"
+            );
+            tokio::time::sleep(*wait).await;
+        }
     }
 
     async fn export(
@@ -267,6 +386,9 @@ impl UsageStore for PostgresUsageStore {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<UsagePage, UsageError> {
+        // Taken before the query, so it is never later than the snapshot the
+        // rows are read from.
+        let unsettled = first_unsettled_id(Timestamp::now(), self.timing.settling_delay);
         let rows = sqlx::query(
             "select id, workspace_id, occurred_at, agent_id, session_id, user_id, account, \
                     reply_id, job_id, round, traffic_type, endpoint, model, \
@@ -278,6 +400,7 @@ impl UsageStore for PostgresUsageStore {
                and ($2::timestamptz is null or occurred_at >= $2) \
                and ($3::timestamptz is null or occurred_at < $3) \
                and ($4::uuid is null or id > $4) \
+               and id < $6 \
              order by id \
              limit $5",
         )
@@ -286,6 +409,7 @@ impl UsageStore for PostgresUsageStore {
         .bind(to)
         .bind(after)
         .bind(limit)
+        .bind(unsettled)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -433,5 +557,32 @@ impl UsageStore for PostgresUsageStore {
             by_source,
             by_traffic,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_older_than_the_delay_are_below_the_cutoff_and_younger_ones_are_not() {
+        let at = |millis: u64, tail: u8| {
+            uuid::Builder::from_unix_timestamp_millis(millis, &[tail; 10]).into_uuid()
+        };
+        let now = Timestamp::from_unix_micros(1_800_000_000_000_999).expect("a time");
+        let cutoff = first_unsettled_id(now, Duration::from_secs(60));
+        assert!(at(1_799_999_939_999, 0xff) < cutoff);
+        assert!(at(1_799_999_940_000, 0) >= cutoff);
+        assert!(at(1_799_999_940_000, 0xff) > cutoff);
+    }
+
+    /// Each limit has to end before the one outside it, and the delay has to
+    /// leave most of itself for a slow commit and for clock differences.
+    #[test]
+    fn the_default_limits_leave_the_delay_its_margin() {
+        let t = LedgerTiming::default();
+        assert!(t.statement_timeout < t.transaction_timeout);
+        assert!(t.transaction_timeout < t.attempt_timeout);
+        assert!(t.transaction_timeout * 10 < t.settling_delay);
     }
 }

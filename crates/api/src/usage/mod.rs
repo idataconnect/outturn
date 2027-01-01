@@ -12,7 +12,7 @@ use outturn_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use postgres::PostgresUsageStore;
+pub use postgres::{LedgerTiming, PostgresUsageStore};
 
 /// The workspace the platform's own work bills to.
 pub const PLATFORM_WORKSPACE: Uuid = outturn_core::model_settings::PLATFORM_WORKSPACE;
@@ -123,8 +123,14 @@ impl UsageSource {
 }
 
 /// What a caller records. The id and timestamp are the store's.
-#[derive(Debug, Clone)]
+///
+/// Serialized into the log when it cannot be written, so the usage can be
+/// recovered from there.
+#[derive(Debug, Clone, Serialize)]
 pub struct RecordUsage {
+    /// Identifies the model call. Recording the same key twice in a workspace
+    /// leaves one row, so a call that is made again needs a new key.
+    pub call_key: Uuid,
     pub workspace_id: Uuid,
     pub agent_id: Option<Uuid>,
     pub session_id: Option<Uuid>,
@@ -242,11 +248,15 @@ pub enum UsageError {
 
 #[async_trait]
 pub trait UsageStore: Send + Sync {
+    /// Writes one row, trying again when an attempt fails. When every attempt
+    /// has failed, the row is logged at error and the last failure returned.
     async fn record(&self, entry: RecordUsage) -> Result<(), UsageError>;
 
     /// A workspace's rows in id order -- which is time order, ids being UUIDv7 --
-    /// within a window, from a cursor. Stable for a closed window: nothing is
-    /// ever updated or deleted, so the same call returns the same rows.
+    /// within a window, from a cursor. Rows younger than the settling delay are
+    /// left out, because a row with an earlier id may not have committed yet.
+    /// Stable for a closed window that has settled: nothing is ever updated or
+    /// deleted, so the same call returns the same rows.
     async fn export(
         &self,
         workspace_id: Uuid,

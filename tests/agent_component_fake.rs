@@ -1331,11 +1331,14 @@ async fn a_look_at_an_image_is_billed_and_takes_a_round() {
     .await;
 
     let calls = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
+    let keys = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let mut options = options(&gateway, None);
     options.storage = Some(store.clone());
     options.on_usage = Some({
         let calls = Arc::clone(&calls);
+        let keys = Arc::clone(&keys);
         Arc::new(move |c: &outturn::runtime::component::CallUsage| {
+            keys.lock().expect("lock").insert(c.call_key);
             calls
                 .lock()
                 .expect("lock")
@@ -1379,6 +1382,11 @@ async fn a_look_at_an_image_is_billed_and_takes_a_round() {
             (2, "assistant".to_string()),
         ],
         "every call reports its cost, and the look says it was one"
+    );
+    assert_eq!(
+        keys.lock().expect("lock").len(),
+        3,
+        "each call, the look included, has a key of its own"
     );
     // The fake reports 7 completion tokens a call: the look is in the total.
     assert_eq!(

@@ -145,6 +145,7 @@ pub fn sinks_for(tx: &tokio::sync::mpsc::UnboundedSender<ExecuteEvent>) -> Sinks
         let tx = tx.clone();
         Arc::new(move |call: &CallUsage| {
             let _ = tx.send(ExecuteEvent::Usage {
+                call_key: Some(call.call_key),
                 round: call.round,
                 traffic_type: Some(call.traffic_type.clone()),
                 endpoint: call.endpoint.clone(),

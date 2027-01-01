@@ -278,6 +278,10 @@ pub enum ExecuteEvent {
     /// still bills for three, and a turn that fell back mid-way names both
     /// providers.
     Usage {
+        /// Identifies this call, so that it is recorded once however many
+        /// times it is written. Absent from an older runtime.
+        #[serde(default)]
+        call_key: Option<uuid::Uuid>,
         /// Which call within the turn, from zero.
         round: u32,
         /// The class of traffic the call went out as: the turn's own for a

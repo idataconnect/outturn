@@ -87,6 +87,9 @@ pub type ConnectionSink = Arc<dyn Fn(&str, uuid::Uuid) + Send + Sync>;
 /// turn that failed after three calls still has three.
 #[derive(Debug, Clone)]
 pub struct CallUsage {
+    /// Identifies this call in the ledger. Every call has its own, a second
+    /// attempt at the same round included.
+    pub call_key: uuid::Uuid,
     pub round: u32,
     /// The class of traffic the call went out as. A turn's rounds are its
     /// own traffic type; a look at an image is `vision`, so the ledger can

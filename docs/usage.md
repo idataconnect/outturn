@@ -22,6 +22,7 @@ Every dimension a bill might be cut along is on the row:
 | `credential_owner` | Whose key paid: `operator` or `workspace` |
 | `fallback` | `none`, `same_model` or `cross_model` |
 | five token columns | As the provider reported them, normalized |
+| `call_key` | Which model call this is, so writing it twice leaves one row. Not in the export |
 | `provider_usage` | The provider's usage object verbatim, for dimensions the columns do not model |
 | `service_tier` | The price tier that served it, where a provider has them |
 
@@ -66,7 +67,8 @@ For the Anthropic protocol the gateway's translation is lossy by design, so
 the original rides through under an `anthropic` key.
 
 Append-only. Nothing updates or deletes a row, so an export of a closed window
-returns the same rows every time it is run.
+returns the same rows every time it is run, once the window has settled (see
+"The settling delay" below).
 
 ## The account label
 
@@ -99,21 +101,75 @@ platform itself spend" the same export as everyone else's.
 - `workspace_id`: system administrators only. Everyone else gets their own.
 
 The response is `{ entries: [...], next: <id> | null }`. A null `next` means
-the window is exhausted.
+there is nothing more to read yet. A reader following the live end keeps the
+cursor it had and asks again later.
 
 The export is the product. An operator runs it across workspaces and bills them.
 A workspace runs it on its own ledger, joins `account` to its records, applies its
 own rates, and bills its customers. Nobody needs a billing system inside
 outturn, which is good, because every customer's is different.
 
+### The settling delay
+
+The export returns a row once its id is 60 seconds old, and not before.
+
+An id is generated before its row commits, so two rows can commit in the
+opposite order to their ids. A reader that was given the later one first would
+move its cursor past the earlier one and never see it, and that usage would
+never be billed. Waiting gives the earlier row time to commit.
+
+To export a closed window in full, start two minutes or more after its `to`.
+That is the settling delay and as much again for the difference between
+`occurred_at`, which Postgres dates, and the id, which the API does.
+
+The delay works because an insert is stopped long before its id is that old:
+
+| Limit | Is | Set where |
+|---|---|---|
+| Insert statement | 3 seconds | `statement_timeout`, in Postgres |
+| Transaction, up to the start of its commit | 4 seconds | `transaction_timeout`, in Postgres |
+| Whole attempt, waiting for a connection included | 5 seconds | the API |
+
+The limits that count are the ones in Postgres. An API that stops waiting does
+not stop Postgres from committing. The id is generated after Postgres has
+started timing the transaction, so a commit starts at most 4 seconds after the
+id was made.
+
+That leaves 56 seconds, and it is an assumption that two things together fit
+in them:
+
+- **A slow commit.** Neither timeout covers the commit itself: Postgres stops
+  both before it. This was checked on Postgres 18 by having a commit wait for a
+  synchronous standby that never answered, and neither timeout ended the wait.
+- **Clock differences between API pods.** One pod's clock dates an id, and
+  another's decides whether it is old enough.
+
+A deployment where a commit can take a minute, or whose clocks differ by one,
+can still have a row skipped by a reader following the live end. The row is in
+the ledger, and an export that starts from an earlier cursor returns it.
+
+The summary does not page, so it counts a row as soon as it commits.
+
 ## How rows get written
 
 The runtime host emits a `usage` event on the turn's stream the moment each
 model call returns, carrying the endpoint and model the gateway named, whose
 credential paid (a header the gateway sets), and the provider's token counts.
-The API writes a ledger row as each arrives, before the turn ends. A failed
-ledger write is logged at error, because a wrong bill is an operator's problem
-and a quiet one is worse than a loud one.
+The API writes a ledger row as each arrives, before the turn ends.
+
+An insert that fails is tried twice more. Each attempt has a new id, since the
+old one may be too old to export safely, and the same `call_key`. A unique
+index on the key means that an insert which timed out and committed anyway is
+not recorded a second time. The runtime makes the key, one per model call, so
+a call that is made again is a second row: it cost money twice. Session naming,
+compaction and the Models page's test call make their own. An older runtime
+sends no key, and the API makes one when the event arrives.
+
+If every attempt fails, the whole row is logged at error as JSON, token counts
+included, because a wrong bill is an operator's problem and a quiet one is
+worse than a loud one. The last attempt may still have committed, so look for
+the `call_key` in the ledger before adding the row by hand, and give the row a
+new id from `uuidv7()` so that a reader following the live end sees it.
 
 `usage_source` says how much to trust the row. `reported` is the provider's
 own figure for a call that ran to its end. A call cut short -- a stop button,

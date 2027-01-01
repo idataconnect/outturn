@@ -97,6 +97,7 @@ async fn spend(pool: &PgPool, s: &Space, agent: Uuid, session: Uuid, tokens: [i3
     outturn::api::usage::UsageStore::record(
         &outturn::api::usage::PostgresUsageStore::new(pool.clone()),
         outturn::api::usage::RecordUsage {
+            call_key: Uuid::now_v7(),
             workspace_id: s.acme,
             agent_id: Some(agent),
             session_id: Some(session),
