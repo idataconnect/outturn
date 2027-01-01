@@ -664,6 +664,7 @@ impl Worker {
                         }
                     }
                     Ok(ExecuteEvent::Usage {
+                        call_key,
                         round,
                         traffic_type: call_traffic,
                         endpoint,
@@ -698,6 +699,10 @@ impl Worker {
                         if let Err(e) = self
                             .usage
                             .record(crate::usage::RecordUsage {
+                                // An older runtime sends no key. One made here
+                                // still covers this insert's own retries, and
+                                // the report is only sent once.
+                                call_key: call_key.unwrap_or_else(uuid::Uuid::now_v7),
                                 workspace_id: payload.workspace_id,
                                 agent_id: Some(payload.agent_id),
                                 session_id: Some(payload.session_id),

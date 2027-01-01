@@ -83,6 +83,7 @@ impl AgentHost {
         };
         if let Some(sink) = &self.on_usage {
             sink(&CallUsage {
+                call_key: uuid::Uuid::now_v7(),
                 round: self.rounds_used.saturating_sub(1),
                 traffic_type: traffic_type.to_string(),
                 endpoint: served.endpoint.clone().unwrap_or_default(),

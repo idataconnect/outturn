@@ -552,6 +552,7 @@ impl Worker {
         if let Err(e) = self
             .usage
             .record(crate::usage::RecordUsage {
+                call_key: uuid::Uuid::now_v7(),
                 workspace_id,
                 // The agent whose turn this compacted, so the spend lands with
                 // the work that caused it rather than in an unattributed pile
