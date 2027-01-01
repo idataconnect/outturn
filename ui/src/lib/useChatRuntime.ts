@@ -1309,7 +1309,11 @@ export function useChatRuntime(
           // placeholder is left alone because nothing was discarded
           // server-side. The reader is told what is holding it, not that
           // something broke.
-          const holding = result.events.find((e) => e.kind === 'chat.held')
+          //
+          // The last of them, where a batch has several: a hold that lifted
+          // and was followed by another is over, and the other is not.
+          const heldIndex = result.events.findLastIndex((e) => e.kind === 'chat.held')
+          const holding = result.events[heldIndex]
           if (holding) {
             const { message, resumable, approval, asleep, capped_only } = holding.payload as {
               message: string
@@ -1325,10 +1329,31 @@ export function useChatRuntime(
               asleep: asleep ?? undefined,
               cappedOnly: capped_only ?? false,
             })
-            const { message_id } = holding.payload as { message_id?: string }
-            if (message_id) setMessages((prev) => promptIsParked(prev, message_id))
+            for (const event of result.events) {
+              if (event.kind !== 'chat.held') continue
+              const { message_id } = event.payload as { message_id?: string }
+              if (message_id) setMessages((prev) => promptIsParked(prev, message_id))
+            }
             setSending(false)
             setStopping(false)
+          }
+
+          // A reply that starts after the hold was announced means the hold is
+          // over: every hold is checked before a turn writes one. A cap's hold
+          // lifts with nobody pressing anything, so this is what clears its
+          // line. A hold announced after the reply started still applies, and
+          // is kept. An approval and a sleep are cleared where they are ended.
+          const started = result.events.findLastIndex(
+            (e) =>
+              e.kind === 'chat.retry' ||
+              (e.kind === 'chat.message' &&
+                (e.payload as Message).role === 'assistant' &&
+                !!(e.payload as Message).replies_to),
+          )
+          if (started > heldIndex) {
+            setHeldAt((prev) =>
+              prev?.session === sessionId && !prev.hold.approval && !prev.hold.asleep ? null : prev,
+            )
           }
 
           // A failed turn put back on the queue, by this reader or another
