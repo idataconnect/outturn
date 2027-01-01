@@ -202,8 +202,8 @@ independently, so work goes ahead only while it is under both. The code is
   in `token_reservations` before it asks a provider: four characters to a
   token, less what the conversation's last call had cached, plus up to 2,048
   for the answer. The API deletes the reservation once the call's ledger row is
-  written, so a call is briefly counted twice and never not at all. The gateway
-  renews a reservation while its call runs, and one that is not renewed for two
+  written, so a call is briefly counted twice and never not at all. A row that
+  could not be written leaves its reservation to expire. The gateway renews a reservation while its call runs, and one that is not renewed for two
   minutes stops counting -- which is how long a lost pod can hold tokens back.
 - **A call is allowed while the total is under the cap**, whether or not its own
   estimate would fit. So each turn can take the total past the cap by the one

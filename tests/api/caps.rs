@@ -727,11 +727,13 @@ async fn a_turn_that_meets_a_cap_is_held_and_carries_on() {
     assert_eq!(told[0].0, "chat.held");
     assert_eq!(told[0].1["message"], why.as_str());
     assert_eq!(told[0].1["resumable"], true);
+    assert_eq!(told[0].1["capped_only"], true);
 
     let history = format!("/v1/agent-sessions/{session}/messages");
     let (_, body) = h.get(&history, Some(&s.admin)).await;
     let read: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(read["capped"], why.as_str(), "{body}");
+    assert_eq!(read["capped_only"], true);
 
     // The panel of holds says who holds it in words.
     let (_, body) = h.get("/v1/inhibitors", Some(&s.admin)).await;
@@ -753,6 +755,51 @@ async fn a_turn_that_meets_a_cap_is_held_and_carries_on() {
         .await
         .unwrap();
     assert_eq!(taken.len(), 1, "the message was lost with the refused call");
+    finish!(h);
+}
+
+/// A conversation that something else holds as well is not said to be held by
+/// a cap alone, live or on a reload: more tokens would not start it again.
+#[tokio::test]
+async fn a_cap_under_another_hold_is_not_the_only_one() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    cap_workspace(&h, &s, 100).await;
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    PostgresInhibitorStore::new(pool.clone())
+        .take(TakeInhibitor {
+            scope: Scope::Agent {
+                workspace_id: s.acme,
+                agent_id: s.agent,
+            },
+            strength: Strength::Suspended,
+            reason: "something else".into(),
+            held_by: Uuid::now_v7().to_string(),
+        })
+        .await
+        .expect("hold");
+    say(&h, &s, session, "one").await;
+    assert!(take(&h, &s).await.is_none());
+
+    let told: Value = sqlx::query_scalar(
+        "select payload from events where session_id = $1 and kind = 'chat.held'",
+    )
+    .bind(session)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(told["capped_only"], false, "{told}");
+    let (_, body) = h
+        .get(
+            &format!("/v1/agent-sessions/{session}/messages"),
+            Some(&s.admin),
+        )
+        .await;
+    let read: Value = serde_json::from_str(&body).unwrap();
+    assert!(read["capped"].is_string(), "{body}");
+    assert_eq!(read["capped_only"], false);
     finish!(h);
 }
 
@@ -793,20 +840,6 @@ async fn a_buffered_call_over_the_cap_is_marked_as_held() {
     finish!(h);
 }
 
-/// Collects what is logged at error on this thread.
-#[derive(Clone, Default)]
-struct Errors(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Errors {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A gateway that cannot reach the database answers a running turn's calls,
 /// and logs at error that caps are not being checked.
 #[tokio::test]
@@ -822,21 +855,95 @@ async fn an_unreachable_database_lets_the_call_go_ahead_and_says_so() {
     gone.close().await;
     let app = gateway(&h, gone);
 
-    let errors = Errors::default();
-    let sink = errors.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::ERROR)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
-
     let (status, _, body) = call(&app, STREAM, &token).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Hello"), "{body}");
-    let logged = String::from_utf8(errors.0.lock().unwrap().clone()).unwrap();
+    let logged = String::from_utf8(ledger_log().lock().unwrap().clone()).unwrap();
     assert!(
-        logged.contains("daily token caps are not being checked"),
+        logged.lines().any(|line| line.contains("ERROR")
+            && line.contains("daily token caps are not being checked")
+            && line.contains(&session.to_string())),
         "{logged}"
     );
+    finish!(h);
+}
+
+/// Makes writing a ledger row fail until `attempts` have been made, or, on any
+/// attempt, where the call's reservation has already gone.
+async fn fail_the_ledger_until(pool: &PgPool, attempts: i64) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "create sequence ledger_attempts; \
+         create function refuse_a_row() returns trigger language plpgsql as $$ begin \
+             if nextval('ledger_attempts') < {attempts} \
+                 or not exists (select 1 from token_reservations) then \
+                 raise exception 'the ledger is not taking rows'; \
+             end if; \
+             return new; \
+         end $$; \
+         create trigger refuse_a_row before insert on usage_ledger \
+             for each row execute function refuse_a_row();"
+    )))
+    .execute(pool)
+    .await
+    .expect("trigger");
+}
+
+/// Runs one capped call of a turn and reports its usage against a ledger that
+/// refuses rows until `attempts` have been made. Returns the reservation.
+async fn report_a_call_when_the_ledger_fails(h: &Harness, s: &Space, attempts: i64) -> Uuid {
+    let session = a_session(h, s, s.agent).await;
+    let pool = &h.db.pool;
+    cap_workspace(h, s, 1_000_000).await;
+    say(h, s, session, "one").await;
+    let turn = take(h, s).await.expect("a turn");
+    let app = gateway(h, pool.clone());
+    let (_, reservation, _) = call(&app, STREAM, &turn.token).await;
+    let reservation = reservation.expect("a reservation");
+
+    fail_the_ledger_until(pool, attempts).await;
+    let usage = serde_json::json!({
+        "kind": "usage", "call_key": Uuid::now_v7(), "round": 0, "endpoint": "scripted",
+        "model": "scripted", "paid_by": "operator", "prompt_tokens": 1200,
+        "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "reasoning_tokens": 0, "reservation": reservation,
+    });
+    report(h, s, &turn, &[usage, done("Hello", None)]).await;
+    reservation
+}
+
+/// A ledger row written on a second attempt settles its reservation, which was
+/// still there when that attempt was made.
+#[tokio::test]
+async fn a_reservation_is_settled_once_a_retried_row_is_written() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    report_a_call_when_the_ledger_fails(&h, &s, 2).await;
+    assert_eq!(count(&h.db.pool, "usage_ledger").await, 1);
+    assert_eq!(count(&h.db.pool, "token_reservations").await, 0);
+    finish!(h);
+}
+
+/// A call whose ledger row is never written goes on counting by its
+/// reservation, until that expires.
+#[tokio::test]
+async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let reservation = report_a_call_when_the_ledger_fails(&h, &s, i64::MAX).await;
+    let pool = &h.db.pool;
+    assert_eq!(count(pool, "usage_ledger").await, 0);
+    let (id, expires_at): (Uuid, Timestamp) =
+        sqlx::query_as("select id, expires_at from token_reservations")
+            .fetch_one(pool)
+            .await
+            .expect("the reservation is left");
+    assert_eq!(id, reservation);
+
+    caps::review(pool, expires_at - SignedDuration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(count(pool, "token_reservations").await, 1);
+    caps::review(pool, expires_at).await.unwrap();
+    assert_eq!(count(pool, "token_reservations").await, 0);
     finish!(h);
 }

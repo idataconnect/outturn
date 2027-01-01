@@ -110,7 +110,8 @@ async fn harness_converting_at(heic_url: &str) -> Harness {
     harness_with(outturn::api::LONG_POLL, None, Some(heic_url.to_string())).await
 }
 
-/// What the usage ledger has logged in this test binary, warnings and errors.
+/// What the usage ledger has logged in this test binary, warnings and errors,
+/// and the gateway's router, errors only.
 ///
 /// Installed for the whole process, and by every harness before it runs
 /// anything. `tracing` remembers whether a log line is wanted from the first
@@ -124,7 +125,7 @@ fn ledger_log() -> &'static std::sync::Mutex<Vec<u8>> {
     LOG.get_or_init(|| {
         let log: &'static std::sync::Mutex<Vec<u8>> = Box::leak(Box::default());
         tracing_subscriber::fmt()
-            .with_env_filter("outturn_api::usage=warn")
+            .with_env_filter("outturn_api::usage=warn,outturn_gateway::router=error")
             .with_ansi(false)
             .with_writer(move || log.make_writer())
             .init();
