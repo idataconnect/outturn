@@ -22,6 +22,8 @@ pub struct GatewayState {
     /// statically configured providers, which is what it did before either
     /// existed.
     pub(crate) health: Option<sqlx::postgres::PgPool>,
+    /// Whether the log has said that, with no database, no cap is checked.
+    caps_unchecked: std::sync::Once,
     providers_by_account: routing::ProviderCache,
     /// Where a vetted outbound request physically leaves from. `Direct` here
     /// and in any open-source deployment; the seam exists because spreading
@@ -69,6 +71,7 @@ impl GatewayState {
             providers,
             auth,
             health: None,
+            caps_unchecked: std::sync::Once::new(),
             providers_by_account: routing::ProviderCache::default(),
             egress_transport: Arc::new(egress::transport::Direct),
             // Read once, at startup: an operator changing which internal hosts
@@ -202,7 +205,8 @@ impl GatewayState {
 
     /// Sets tokens aside for a model call, or says which daily cap refuses it.
     ///
-    /// `Ok(None)` where no cap applies, and where the database cannot be asked:
+    /// `Ok(None)` where no cap applies, and where there is no database to ask or
+    /// it cannot be reached:
     /// a running turn carries on, as it does for every other hold, and the log
     /// says at error that spending is not being checked.
     async fn admit(
@@ -212,6 +216,16 @@ impl GatewayState {
         request: &ChatCompletionRequest,
     ) -> Result<Option<Reservation>, String> {
         let Some(pool) = &self.health else {
+            // Once, not per call: a gateway may be run without a database on
+            // purpose, and every call it answers comes through here.
+            self.caps_unchecked.call_once(|| {
+                tracing::error!(
+                    workspace_id = %claims.workspace_id,
+                    session_id = %claims.subject,
+                    "this gateway has no database, so daily token caps are not being checked; \
+                     said once, for the first call"
+                );
+            });
             return Ok(None);
         };
         let estimate = caps::Estimate::of(request);

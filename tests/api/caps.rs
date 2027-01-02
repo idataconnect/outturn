@@ -1312,6 +1312,36 @@ async fn naming_and_compaction_settle_only_what_was_reported() {
     }
 }
 
+/// A gateway with no database checks no cap, and says so once rather than on
+/// every call.
+#[tokio::test]
+async fn a_gateway_with_no_database_says_caps_are_not_checked() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let validator =
+        TokenValidator::new(&h.public_key, outturn::auth::AUDIENCE_GATEWAY).expect("validator");
+    let app = outturn::gateway::routes(Arc::new(outturn::gateway::GatewayState::new(
+        vec![Arc::new(Scripted::costing(5))],
+        validator,
+    )));
+    for _ in 0..3 {
+        let (_, _, body) = call(&app, STREAM, &turn_token(&h, &s, session)).await;
+        assert!(body.contains("Hello"), "{body}");
+    }
+    let logged = String::from_utf8(ledger_log().lock().unwrap().clone()).unwrap();
+    let said = logged
+        .lines()
+        .filter(|line| {
+            line.contains("ERROR")
+                && line.contains("daily token caps are not being checked")
+                && line.contains(&session.to_string())
+        })
+        .count();
+    assert_eq!(said, 1, "{logged}");
+    finish!(h);
+}
+
 /// The platform's row is the default for workspaces, not a cap on the platform:
 /// an operator testing a model is never refused by it.
 #[tokio::test]
