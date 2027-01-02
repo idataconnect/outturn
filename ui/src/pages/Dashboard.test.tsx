@@ -126,9 +126,44 @@ describe('Dashboard', () => {
 
   it('leads with the window total and names what it covers', async () => {
     show(signedIn())
-    // 1,000 tokens across the five kinds, compacted.
+    // 1,000 tokens across the four kinds, compacted.
     expect(await hero()).toHaveTextContent('1,000')
     expect(screen.getByText(/across 4 model calls/)).toBeInTheDocument()
+  })
+
+  it('counts reasoning once, as part of completion', async () => {
+    const base = fixture()
+    summary = { ...base, totals: { ...base.totals, reasoning_tokens: 70 } }
+    show(signedIn())
+    // Still 1,000: 70 of the 100 completion tokens were reasoning.
+    expect(await hero()).toHaveTextContent('1,000')
+  })
+
+  it('lists reasoning in the table, each figure under its own header', async () => {
+    const base = fixture()
+    const figures = {
+      prompt_tokens: 101,
+      completion_tokens: 102,
+      cache_write_tokens: 103,
+      cache_read_tokens: 104,
+      reasoning_tokens: 71,
+    }
+    summary = { ...base, daily: [{ ...base.daily[0], ...figures }] }
+    show(signedIn())
+    await hero()
+    await userEvent.click(screen.getByRole('button', { name: 'Table' }))
+
+    const headers = screen.getAllByRole('columnheader').map((h) => h.textContent)
+    const cells = screen.getAllByRole('cell').map((c) => c.textContent)
+    const under = Object.fromEntries(headers.map((header, i) => [header, cells[i]]))
+    expect(under).toMatchObject({
+      Prompt: '101',
+      Completion: '102',
+      'Cache write': '103',
+      'Cache read': '104',
+      'of which reasoning': '71',
+    })
+    expect(headers.indexOf('of which reasoning')).toBe(headers.indexOf('Completion') + 1)
   })
 
   it('says how much of the total nobody measured', async () => {

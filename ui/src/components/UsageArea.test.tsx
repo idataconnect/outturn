@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
 
 import UsageArea, { type Bucket } from './UsageArea'
 
@@ -33,10 +33,42 @@ describe('UsageArea', () => {
     expect(screen.getByText('Prompt')).toBeInTheDocument()
     expect(screen.getByText('Completion')).toBeInTheDocument()
     expect(screen.queryByText('Cache write')).not.toBeInTheDocument()
-    expect(screen.queryByText('Reasoning')).not.toBeInTheDocument()
+    expect(screen.queryByText('of which reasoning')).not.toBeInTheDocument()
 
     // One filled wash and one 2px top line per band.
     expect(container.querySelectorAll('path[fill-opacity]')).toHaveLength(2)
+  })
+
+  it('does not stack reasoning on top of the completion count that includes it', () => {
+    const day = { calls: 1, prompt_tokens: 100, completion_tokens: 80 }
+    const bands = (reasoning_tokens: number) => {
+      const { container, unmount } = render(
+        <UsageArea buckets={[bucket('2026-09-19T00:00:00Z', { ...day, reasoning_tokens })]} />,
+      )
+      const drawn = [...container.querySelectorAll('path[fill-opacity]')].map((p) =>
+        p.getAttribute('d'),
+      )
+      unmount()
+      return drawn
+    }
+    expect(bands(60)).toHaveLength(2)
+    expect(bands(60)).toEqual(bands(0))
+  })
+
+  it('shows the reasoning of the day pointed at, with its figure', () => {
+    // jsdom lays nothing out, so the chart is given the width it has on a page.
+    const box = vi
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 0, 720, 220))
+    const day = { calls: 1, prompt_tokens: 100, completion_tokens: 80, reasoning_tokens: 61 }
+    const { container } = render(<UsageArea buckets={[bucket('2026-09-19T00:00:00Z', day)]} />)
+    expect(screen.queryByText('of which reasoning')).not.toBeInTheDocument()
+
+    fireEvent.pointerMove(container.firstElementChild!, { clientX: 300 })
+    const row = screen.getByText('of which reasoning').closest('li')
+    expect(row).toHaveTextContent(/61$/)
+    expect(row?.previousElementSibling).toHaveTextContent(/^Completion80$/)
+    box.mockRestore()
   })
 
   it('says so rather than drawing an empty stack when nothing happened', () => {

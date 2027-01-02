@@ -340,9 +340,9 @@ async fn gemini_accepts_a_history_it_never_signed() {
     );
 }
 
-/// Thinking tokens are billed at output rates and are not inside the answer's
-/// count, so they are carried separately. If Google folds them in, this
-/// catches it before a bill does.
+/// Google counts thinking apart from the answer, and the canonical completion
+/// count is the two added together. If Google starts counting thinking inside
+/// the answer, its own total no longer matches and this fails.
 #[tokio::test]
 async fn gemini_reports_thinking_apart_from_the_answer() {
     let model = "gemini-3.7-flash";
@@ -369,11 +369,16 @@ async fn gemini_reports_thinking_apart_from_the_answer() {
             Some(thoughts as u32),
             "thinking was reported but did not reach the canonical shape"
         );
-        assert_ne!(
+        let answer = raw["candidatesTokenCount"].as_u64().unwrap_or(0);
+        assert_eq!(
             u64::from(usage.completion_tokens),
-            thoughts + raw["candidatesTokenCount"].as_u64().unwrap_or(0),
-            "thinking looks to have been folded into the answer's count, \
-             which double-counts it"
+            answer + thoughts,
+            "the completion count is the answer and the thinking together"
+        );
+        assert_eq!(
+            raw["promptTokenCount"].as_u64().unwrap_or(0) + answer + thoughts,
+            raw["totalTokenCount"].as_u64().unwrap_or(0),
+            "Google's own total does not count thinking apart from the answer"
         );
     }
 }
