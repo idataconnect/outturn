@@ -4,7 +4,7 @@ import { AlertTriangle, Table2 } from 'lucide-react'
 import { ApiError, api } from '../lib/api'
 import { useSession } from '../lib/session'
 import {
-  REASONING,
+  TABLE_KINDS,
   TOKEN_KINDS,
   cacheHitRate,
   compact,
@@ -411,7 +411,7 @@ export default function Dashboard() {
                       <tr className="text-left text-xs text-surface-500 dark:text-surface-400">
                         <th className="py-1.5 pr-3 font-medium">Day</th>
                         <th className="py-1.5 px-3 font-medium text-right">Calls</th>
-                        {[...TOKEN_KINDS, REASONING].map((kind) => (
+                        {TABLE_KINDS.map((kind) => (
                           <th key={kind.key} className="py-1.5 px-3 font-medium text-right">
                             {kind.label}
                           </th>
@@ -426,7 +426,7 @@ export default function Dashboard() {
                         <tr key={bucket.at} className="text-surface-800 dark:text-surface-200">
                           <td className="py-1.5 pr-3 whitespace-nowrap">{dayLabel(bucket.at)}</td>
                           <td className="py-1.5 px-3 text-right">{exact(bucket.calls)}</td>
-                          {[...TOKEN_KINDS, REASONING].map((kind) => (
+                          {TABLE_KINDS.map((kind) => (
                             <td key={kind.key} className="py-1.5 px-3 text-right">
                               {exact(bucket[kind.key])}
                             </td>

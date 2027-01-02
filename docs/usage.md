@@ -293,8 +293,8 @@ all tokens set context re-read against completions written, and answered
 nothing.
 
 Reasoning is not in the stack or in the headline total either, because the
-completion count already includes it. The tooltip and the table show it as a
-figure of its own.
+completion count already includes it. The tooltip and the table show it
+directly after completion, as "of which reasoning".
 
 The other is that every chart has a table behind it carrying the same figures,
 and that the series colors are checked rather than chosen: they come from the

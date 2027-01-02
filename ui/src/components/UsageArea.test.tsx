@@ -33,7 +33,7 @@ describe('UsageArea', () => {
     expect(screen.getByText('Prompt')).toBeInTheDocument()
     expect(screen.getByText('Completion')).toBeInTheDocument()
     expect(screen.queryByText('Cache write')).not.toBeInTheDocument()
-    expect(screen.queryByText('Reasoning')).not.toBeInTheDocument()
+    expect(screen.queryByText('of which reasoning')).not.toBeInTheDocument()
 
     // One filled wash and one 2px top line per band.
     expect(container.querySelectorAll('path[fill-opacity]')).toHaveLength(2)
@@ -62,11 +62,12 @@ describe('UsageArea', () => {
       .mockReturnValue(new DOMRect(0, 0, 720, 220))
     const day = { calls: 1, prompt_tokens: 100, completion_tokens: 80, reasoning_tokens: 61 }
     const { container } = render(<UsageArea buckets={[bucket('2026-09-19T00:00:00Z', day)]} />)
-    expect(screen.queryByText('Reasoning (part of completion)')).not.toBeInTheDocument()
+    expect(screen.queryByText('of which reasoning')).not.toBeInTheDocument()
 
     fireEvent.pointerMove(container.firstElementChild!, { clientX: 300 })
-    const row = screen.getByText('Reasoning (part of completion)').closest('li')
+    const row = screen.getByText('of which reasoning').closest('li')
     expect(row).toHaveTextContent(/61$/)
+    expect(row?.previousElementSibling).toHaveTextContent(/^Completion80$/)
     box.mockRestore()
   })
 

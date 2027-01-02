@@ -161,8 +161,9 @@ describe('Dashboard', () => {
       Completion: '102',
       'Cache write': '103',
       'Cache read': '104',
-      'Reasoning (part of completion)': '71',
+      'of which reasoning': '71',
     })
+    expect(headers.indexOf('of which reasoning')).toBe(headers.indexOf('Completion') + 1)
   })
 
   it('says how much of the total nobody measured', async () => {
