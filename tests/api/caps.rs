@@ -495,6 +495,18 @@ async fn calls_in_flight_count_against_the_cap() {
     let why = held(admit(&h.db.pool, &s, session, now).await);
     assert!(why.contains("20 set aside for calls in progress"), "{why}");
 
+    // Another call is recorded meanwhile. The hold says what is used now, not
+    // what was when it was taken.
+    let second = a_session(&h, &s, s.agent).await;
+    spend(&h.db.pool, &s, s.agent, second, [15, 0, 0, 0]).await;
+    assert_eq!(caps::review(&h.db.pool, now).await.unwrap(), 0);
+    let said: String = sqlx::query_scalar("select reason from inhibitors")
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert!(said.contains("15 tokens used today"), "{said}");
+    cap_workspace(&h, &s, 30).await;
+
     // Settled for less than was set aside, the total is under the cap again.
     spend(&h.db.pool, &s, s.agent, session, [5, 0, 0, 0]).await;
     caps::settle(&h.db.pool, s.acme, first).await.unwrap();

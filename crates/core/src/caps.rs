@@ -321,8 +321,9 @@ async fn hold_where_reached(
 
 /// Takes one cap's hold, or finds the one already taken. Returns its reason.
 ///
-/// A hold taken under another cap, or for an earlier day, is reworded rather
-/// than taken again: it is the same hold, and what it says has changed.
+/// Where what it says has changed -- another cap, another day, or calls in
+/// flight since recorded for what they cost -- the standing hold is reworded
+/// rather than taken again.
 async fn hold(
     tx: &mut Transaction<'_, Postgres>,
     workspace: Uuid,
@@ -350,7 +351,9 @@ async fn hold(
 
     let why = reason(whose, cap, spent, lifts_at);
     let id = match standing {
-        Some((_, said, was, until)) if was == stored_cap && until == lifts_at => return Ok(said),
+        Some((_, said, was, until)) if said == why && was == stored_cap && until == lifts_at => {
+            return Ok(said);
+        }
         Some((id, ..)) => {
             sqlx::query("update inhibitors set reason = $2 where id = $1")
                 .bind(id)
