@@ -68,6 +68,33 @@ fn note_if_cut_off(message: &crate::chat::Message, projected: &mut Vec<serde_jso
     }));
 }
 
+/// Marks a reply a daily token cap paused, in its metadata.
+pub(super) const PAUSED_MARK: &str = "paused";
+
+fn was_paused(message: &crate::chat::Message) -> bool {
+    message.role == "assistant"
+        && message.metadata.get(PAUSED_MARK).and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// What follows a paused reply that ends on the agent's own words.
+///
+/// The turn that carries on has no new message to answer, and some providers
+/// refuse a conversation ending on the model's own. After a tool's result there
+/// is something to go on from, and nothing is added.
+fn note_if_paused(message: &crate::chat::Message, projected: &mut Vec<serde_json::Value>) {
+    if !was_paused(message) || projected.last().is_none_or(|m| m["role"] != "assistant") {
+        return;
+    }
+    projected.push(serde_json::json!({
+        "role": "user",
+        "parts": [{"type": "text", "text": format!(
+            "{PLATFORM_NOTE}\n\nThis turn was paused after your reply above and has \
+             now resumed. Carry on from where you stopped. If nothing is left to do, \
+             say so in one sentence rather than repeating the reply."
+        )}],
+    }));
+}
+
 /// The projection alone, for callers that do not need to name stored messages.
 /// Keeps what a reply's tool calls were signed with, for the turns after it.
 pub(super) async fn keep_signatures(
@@ -241,6 +268,11 @@ pub(super) fn projected_with_steers(
             && parts
                 .iter()
                 .any(|p| p["type"] == "steer" && p["id"].as_str().and_then(steer).is_some());
+        // Paused before it said anything, so there is nothing to replay. An
+        // empty reply is also one some providers refuse.
+        if was_paused(message) && calls.is_empty() && !took_one && message.content.is_empty() {
+            continue;
+        }
         if calls.is_empty() && !took_one {
             // Every summary is labeled on the way out, not only the newest.
             // An older one whose id sorts above the newest mark survives
@@ -299,6 +331,7 @@ pub(super) fn projected_with_steers(
                 "parts": [{"type": "text", "text": text}],
             }));
             note_if_cut_off(message, &mut projected);
+            note_if_paused(message, &mut projected);
             sources.extend(std::iter::repeat_n(
                 message.id,
                 projected.len() - entries_before,
@@ -415,6 +448,7 @@ pub(super) fn projected_with_steers(
         }
         flush(&mut open, &mut awaiting, &mut projected);
         note_if_cut_off(message, &mut projected);
+        note_if_paused(message, &mut projected);
         sources.extend(std::iter::repeat_n(
             message.id,
             projected.len() - entries_before,

@@ -12,8 +12,8 @@ use outturn_core::storage::stored;
 use crate::chat::Usage;
 
 use super::projection::{
-    answered, keep_signatures, marked, projected_with_steers, repeated, signed_replies, steers_of,
-    up_to, without_gate_mark,
+    PAUSED_MARK, answered, keep_signatures, marked, projected_with_steers, repeated,
+    signed_replies, steers_of, up_to, without_gate_mark,
 };
 use super::{ChatTurnPayload, Prepared, Worker};
 
@@ -1809,6 +1809,9 @@ impl Worker {
         } else {
             serde_json::json!({})
         };
+        if reply.paused.is_some() {
+            metadata[PAUSED_MARK] = serde_json::json!(true);
+        }
         // Whose own keys this reply's requests carried, for everybody reading
         // the session to see (docs/user-credentials.md, *Several people in one
         // session*).

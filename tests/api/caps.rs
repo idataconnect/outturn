@@ -1469,7 +1469,9 @@ fn lines(turn: &Taken) -> Vec<(String, String)> {
 }
 
 /// A paused turn took two messages. The first was acted on, and is replayed
-/// where it was taken; the second reached no model, and is offered again.
+/// where it was taken; the second reached no model, and is offered again. The
+/// conversation ends on something from outside the agent, since some providers
+/// refuse one that ends on the agent's own words.
 #[tokio::test]
 async fn a_resumed_turn_reads_what_it_acted_on_and_is_offered_the_rest() {
     let h = harness_or_skip!();
@@ -1528,11 +1530,31 @@ async fn a_resumed_turn_reads_what_it_acted_on_and_is_offered_the_rest() {
         at("and breakfast").is_none(),
         "read before it is offered: {read:?}"
     );
+    let last = read.last().unwrap();
+    assert_eq!(last.0, "user", "it ends on the agent's own words: {read:?}");
+    assert!(last.1.contains("the platform wrote this"), "{read:?}");
+
     let offered = outturn::gateway::routing::take_pending(pool, session, again.reply)
         .await
         .unwrap();
     let offered: Vec<&str> = offered.iter().map(|m| m.content.as_str()).collect();
     assert_eq!(offered, ["and breakfast"]);
+    finish!(h);
+}
+
+/// A turn refused its first call wrote nothing. It resumes from its prompt,
+/// with no empty reply before it.
+#[tokio::test]
+async fn a_turn_paused_before_it_said_anything_resumes_from_its_prompt() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    say(&h, &s, session, "one").await;
+    let turn = take(&h, &s).await.expect("a turn");
+    // No hold stands, so the turn is given back at once.
+    report(&h, &s, &turn, &[done("", Some("a cap since lifted"))]).await;
+    let again = take(&h, &s).await.expect("the turn carries on");
+    assert_eq!(lines(&again), [("user".to_string(), "one".to_string())]);
     finish!(h);
 }
 
