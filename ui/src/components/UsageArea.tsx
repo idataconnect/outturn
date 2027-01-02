@@ -3,6 +3,7 @@ import { useId, useRef, useState } from 'react'
 import {
   CACHE_READ,
   KINDS,
+  REASONING,
   cacheHitRate,
   compact,
   dayLabel,
@@ -60,6 +61,7 @@ export default function UsageArea({ buckets }: { buckets: Bucket[] }) {
   // out, like an empty band, for a window whose provider never reported one.
   const hasCache = buckets.some((b) => b[CACHE_READ.key] > 0)
   const rates = buckets.map(cacheHitRate)
+  const hasReasoning = buckets.some((b) => b[REASONING.key] > 0)
 
   // With the strip present the day labels move under it, so the two panels
   // read as one figure over one x-axis rather than two charts that happen to
@@ -377,6 +379,19 @@ export default function UsageArea({ buckets }: { buckets: Bucket[] }) {
                 </span>
               </li>
             ))}
+            {/* No color swatch: these tokens are inside the completion band. */}
+            {hasReasoning && (
+              <li className="flex items-center gap-2 text-xs">
+                <span aria-hidden className="inline-block w-2 h-2 shrink-0" />
+                <span className="text-surface-600 dark:text-surface-400">{REASONING.label}</span>
+                <span
+                  className="ml-auto pl-3 text-surface-900 dark:text-surface-100"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {exact(active[REASONING.key])}
+                </span>
+              </li>
+            )}
             {hasCache && (
               <li className="flex items-center gap-2 text-xs">
                 <svg width="8" height="8" aria-hidden className="shrink-0">

@@ -276,6 +276,10 @@ cache reads, is the same figure over the whole window -- the count's share of
 all tokens set context re-read against completions written, and answered
 nothing.
 
+Reasoning is not in the stack or in the headline total either, because the
+completion count already includes it. The tooltip and the table show it as a
+figure of its own.
+
 The other is that every chart has a table behind it carrying the same figures,
 and that the series colors are checked rather than chosen: they come from the
 theme's own ramps, stepped until both modes cleared a validator for the

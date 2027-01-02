@@ -3,7 +3,16 @@ import { AlertTriangle, Table2 } from 'lucide-react'
 
 import { ApiError, api } from '../lib/api'
 import { useSession } from '../lib/session'
-import { TOKEN_KINDS, cacheHitRate, compact, dayLabel, exact, measured, share } from '../lib/viz'
+import {
+  REASONING,
+  TOKEN_KINDS,
+  cacheHitRate,
+  compact,
+  dayLabel,
+  exact,
+  measured,
+  share,
+} from '../lib/viz'
 import UsageArea, { type Bucket } from '../components/UsageArea'
 import UsageRanked, { type Slice } from '../components/UsageRanked'
 import StatTile from '../components/StatTile'
@@ -155,9 +164,9 @@ export default function Dashboard() {
   }, [days, everywhere, isOperator, canRead, canReadSkills, workspaceId])
 
   const totals = summary?.totals
-  // Summed over the one list of kinds rather than by naming five fields here,
+  // Summed over the one list of kinds rather than by naming four fields here,
   // so this total and the chart below it can never come to cover different
-  // things. The API sums the same five columns for a slice's `tokens`.
+  // things. The API sums the same four columns for a slice's `tokens`.
   const allTokens = totals
     ? TOKEN_KINDS.reduce((sum, kind) => sum + (totals[kind.key] ?? 0), 0)
     : 0
@@ -402,7 +411,7 @@ export default function Dashboard() {
                       <tr className="text-left text-xs text-surface-500 dark:text-surface-400">
                         <th className="py-1.5 pr-3 font-medium">Day</th>
                         <th className="py-1.5 px-3 font-medium text-right">Calls</th>
-                        {TOKEN_KINDS.map((kind) => (
+                        {[...TOKEN_KINDS, REASONING].map((kind) => (
                           <th key={kind.key} className="py-1.5 px-3 font-medium text-right">
                             {kind.label}
                           </th>
@@ -417,7 +426,7 @@ export default function Dashboard() {
                         <tr key={bucket.at} className="text-surface-800 dark:text-surface-200">
                           <td className="py-1.5 pr-3 whitespace-nowrap">{dayLabel(bucket.at)}</td>
                           <td className="py-1.5 px-3 text-right">{exact(bucket.calls)}</td>
-                          {TOKEN_KINDS.map((kind) => (
+                          {[...TOKEN_KINDS, REASONING].map((kind) => (
                             <td key={kind.key} className="py-1.5 px-3 text-right">
                               {exact(bucket[kind.key])}
                             </td>

@@ -39,6 +39,22 @@ describe('UsageArea', () => {
     expect(container.querySelectorAll('path[fill-opacity]')).toHaveLength(2)
   })
 
+  it('does not stack reasoning on top of the completion count that includes it', () => {
+    const day = { calls: 1, prompt_tokens: 100, completion_tokens: 80 }
+    const bands = (reasoning_tokens: number) => {
+      const { container, unmount } = render(
+        <UsageArea buckets={[bucket('2026-09-19T00:00:00Z', { ...day, reasoning_tokens })]} />,
+      )
+      const drawn = [...container.querySelectorAll('path[fill-opacity]')].map((p) =>
+        p.getAttribute('d'),
+      )
+      unmount()
+      return drawn
+    }
+    expect(bands(60)).toHaveLength(2)
+    expect(bands(60)).toEqual(bands(0))
+  })
+
   it('says so rather than drawing an empty stack when nothing happened', () => {
     render(
       <UsageArea

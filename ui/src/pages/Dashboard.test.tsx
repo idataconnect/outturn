@@ -126,9 +126,17 @@ describe('Dashboard', () => {
 
   it('leads with the window total and names what it covers', async () => {
     show(signedIn())
-    // 1,000 tokens across the five kinds, compacted.
+    // 1,000 tokens across the four kinds, compacted.
     expect(await hero()).toHaveTextContent('1,000')
     expect(screen.getByText(/across 4 model calls/)).toBeInTheDocument()
+  })
+
+  it('counts reasoning once, as part of completion', async () => {
+    const base = fixture()
+    summary = { ...base, totals: { ...base.totals, reasoning_tokens: 70 } }
+    show(signedIn())
+    // Still 1,000: 70 of the 100 completion tokens were reasoning.
+    expect(await hero()).toHaveTextContent('1,000')
   })
 
   it('says how much of the total nobody measured', async () => {

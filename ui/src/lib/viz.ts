@@ -186,8 +186,18 @@ export const KINDS = [
   { key: 'prompt_tokens', label: 'Prompt' },
   { key: 'completion_tokens', label: 'Completion' },
   { key: 'cache_write_tokens', label: 'Cache write' },
-  { key: 'reasoning_tokens', label: 'Reasoning' },
 ] as const
+
+/**
+ * The thinking part of the completion count.
+ *
+ * `completion_tokens` already includes these, so they are shown as a figure
+ * and are not a band in the stack or a term in any total.
+ */
+export const REASONING = {
+  key: 'reasoning_tokens',
+  label: 'Reasoning (part of completion)',
+} as const
 
 /** Shown beside the stack rather than in it. See [`KINDS`]. */
 export const CACHE_READ = { key: 'cache_read_tokens', label: 'Cache read' } as const
@@ -210,13 +220,13 @@ export function cacheHitRate(
 }
 
 /**
- * Every token kind, stack and cache read together.
+ * Every token kind that adds up to a total, stack and cache read together.
  *
  * The one list anything covering *all* of them reads -- the page's total, and
- * the table that stands in for this chart. They were written out separately
+ * the table that stands in for this chart, which adds [`REASONING`]. They were written out separately
  * once and the table lost a column: it claimed to carry every figure the chart
  * encodes while silently omitting cache writes, which is the failure docs/invariants.md
  * describes under "a job state is enumerated in more places than the schema".
- * A sixth kind now reaches all three by being added here.
+ * A fifth kind now reaches all three by being added here.
  */
 export const TOKEN_KINDS = [...KINDS, CACHE_READ] as const
