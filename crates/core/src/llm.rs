@@ -219,7 +219,9 @@ pub struct Usage {
     /// repeated in `completion_tokens_details`, so adding the two counts it
     /// twice.
     pub completion_tokens: u32,
-    /// Prompt, completion, cache reads and cache writes together.
+    /// Prompt, completion, cache reads and cache writes together. Zero when
+    /// the provider reported no total.
+    #[serde(default)]
     pub total_tokens: u32,
     /// Carried through rather than dropped: the breakdown is where the price
     /// differences live, and a field this type does not know about is a field

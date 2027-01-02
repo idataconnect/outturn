@@ -68,6 +68,22 @@ if absent). Add `thoughtsTokenCount` to its `completion_tokens` to correct it.
 Use that field rather than `reasoning_tokens`, which is zero on the rows for
 naming a session and for a test call from the Models page.
 
+Endpoints of the OpenAI protocol differ on whether their completion count
+includes reasoning. The gateway tells them apart by the provider's own total:
+when it equals prompt, completion and reasoning added together, reasoning is
+outside the completion count, and the gateway adds it. Otherwise, or when there
+is no total, `completion_tokens` is what the endpoint reported.
+
+Older rows from such endpoints leave reasoning out, and are not rewritten
+either. `provider_usage` keeps the total beside the counts as the gateway
+settled them, so it identifies these rows too. In a row without a `gemini` or
+`anthropic` key, `completion_tokens` leaves reasoning out when
+`completion_tokens_details.reasoning_tokens` is above zero and `total_tokens`
+equals the sum of `prompt_tokens`, `prompt_tokens_details.cached_tokens` (zero
+if absent), `completion_tokens` and that reasoning count, all read from
+`provider_usage`. Add the reasoning count to the row's `completion_tokens` to
+correct it.
+
 The five normalized columns are what every provider agrees on and every rate
 card needs. They are not a superset and never will be: cache writes priced by
 TTL, service tiers, long-context thresholds, server-side tools billed per call,
@@ -223,8 +239,8 @@ filled in with zeros rather than omitted: a chart drawn from a series that skips
 its empty days draws a quiet day as no day at all, which reads as a shorter
 window rather than an idle one. A slice's `tokens` is prompt, completion, cache
 read and cache write together; reasoning is already in completion. The summary
-adds the columns as stored, so it leaves out the thinking of the older Gemini
-rows described above. Each dimension is ordered by tokens and capped,
+adds the columns as stored, so it leaves out the thinking of the older rows
+described above. Each dimension is ordered by tokens and capped,
 with the tail folded into a single "others" entry rather than dropped, so
 nothing is lost between a dimension's slices.
 
