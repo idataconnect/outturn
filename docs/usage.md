@@ -221,7 +221,10 @@ The response carries the window's totals, a bucket per day, and the window cut
 by workspace, model, agent, account and `usage_source`. Days with no rows are
 filled in with zeros rather than omitted: a chart drawn from a series that skips
 its empty days draws a quiet day as no day at all, which reads as a shorter
-window rather than an idle one. Each dimension is ordered by tokens and capped,
+window rather than an idle one. A slice's `tokens` is prompt, completion, cache
+read and cache write together; reasoning is already in completion. The summary
+adds the columns as stored, so it leaves out the thinking of the older Gemini
+rows described above. Each dimension is ordered by tokens and capped,
 with the tail folded into a single "others" entry rather than dropped, so
 nothing is lost between a dimension's slices.
 

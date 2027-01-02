@@ -271,13 +271,13 @@ impl PostgresUsageStore {
         let scope = scope(workspace_id);
         // Ordered by tokens rather than by calls: a reader cutting a bill by
         // model wants the expensive one at the top, and a cheap model called
-        // often is not the answer to that question.
+        // often is not the answer to that question. `reasoning_tokens` is left
+        // out of the sum because `completion_tokens` already includes it.
         let sql = format!(
             "select {column}::text as key, \
                     count(*) as calls, \
                     (coalesce(sum(prompt_tokens), 0) + coalesce(sum(completion_tokens), 0) \
-                     + coalesce(sum(cache_read_tokens), 0) + coalesce(sum(cache_write_tokens), 0) \
-                     + coalesce(sum(reasoning_tokens), 0))::bigint as tokens \
+                     + coalesce(sum(cache_read_tokens), 0) + coalesce(sum(cache_write_tokens), 0))::bigint as tokens \
              from usage_ledger \
              {scope} \
              group by {column} \
