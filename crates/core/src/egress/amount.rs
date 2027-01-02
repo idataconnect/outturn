@@ -338,6 +338,19 @@ impl Banding {
     }
 }
 
+/// A whole number with its thousands separated: `1,204,512`.
+pub fn grouped(whole: u64) -> String {
+    let digits = whole.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// An amount in a currency's own units, as a person reads it: `£50.00`,
 /// `$1,250.00`, `CHF 12.50`.
 pub fn format(amount: i64, currency: &str, minor_units: u8) -> String {
@@ -345,14 +358,7 @@ pub fn format(amount: i64, currency: &str, minor_units: u8) -> String {
     let sign = if amount < 0 { "-" } else { "" };
     let whole = (amount / scale).unsigned_abs();
     let part = (amount % scale).unsigned_abs();
-    let digits = whole.to_string();
-    let mut grouped = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(c);
-    }
+    let grouped = grouped(whole);
     let number = if minor_units == 0 {
         grouped
     } else {

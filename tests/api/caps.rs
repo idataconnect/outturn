@@ -1093,3 +1093,89 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
 }
 
 const BUFFERED: &str = "/v1/chat/completions";
+
+/// The gateway reads the caps by a query of its own. At every level, from the
+/// operator's default to a template's fixed value, it finds what the settings
+/// API says applies.
+#[tokio::test]
+async fn the_caps_enforced_are_the_ones_the_settings_say() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let pool = &h.db.pool;
+    let fixed = format!(
+        r#"{{"slug":"t","name":"T","availability":"optional","settings":{{"{}":40}}}}"#,
+        caps::AGENT_KEY
+    );
+    let (status, body) = h
+        .post("/v1/platform/agent-templates", Some(&s.root), &fixed)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = h
+        .post(
+            &format!("/v1/agent-templates/{}/install", id_in(&body)),
+            Some(&s.admin),
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let templated: Uuid = serde_json::from_str::<Value>(&body).unwrap()["agent_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // What applies at a level, as its settings page reads it.
+    let value = async |uri: String, key: &str| {
+        let (status, body) = h.get(&uri, Some(&s.admin)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str::<Vec<Value>>(&body)
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == key)
+            .unwrap_or_else(|| panic!("no {key}: {body}"))["value"]
+            .as_u64()
+            .unwrap()
+    };
+    let agrees = async |after: &str| {
+        for agent in [s.agent, templated] {
+            let said = (
+                value("/v1/settings".into(), caps::WORKSPACE_KEY).await,
+                value(format!("/v1/agents/{agent}/settings"), caps::AGENT_KEY).await,
+            );
+            let found = caps::in_force(pool, s.acme, agent).await.unwrap();
+            assert_eq!(found, said, "after {after}");
+        }
+    };
+    agrees("nothing").await;
+    for (uri, token, value) in [
+        (
+            "/v1/platform/settings/agent_daily_tokens".into(),
+            &s.root,
+            10,
+        ),
+        (
+            "/v1/platform/settings/workspace_daily_tokens".into(),
+            &s.root,
+            11,
+        ),
+        ("/v1/settings/agent_daily_tokens".into(), &s.admin, 20),
+        (
+            format!("/v1/workspaces/{}/settings/workspace_daily_tokens", s.acme),
+            &s.root,
+            21,
+        ),
+        (
+            format!("/v1/agents/{}/settings/agent_daily_tokens", s.agent),
+            &s.admin,
+            30,
+        ),
+    ] {
+        assert_eq!(
+            put(&h, &uri, token, value.into()).await,
+            StatusCode::NO_CONTENT,
+            "{uri}"
+        );
+        agrees(&uri).await;
+    }
+    finish!(h);
+}

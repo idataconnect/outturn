@@ -19,9 +19,10 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::egress::amount::grouped;
 use crate::inhibitor::{Inhibitor, Scope, Strength};
-use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent};
-use crate::model_settings::{PLATFORM_WORKSPACE, RUNNING_VERSION};
+use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent, estimated_tokens};
+use crate::model_settings::WORKSPACE_RANK;
 use crate::time::{SignedDuration, Timestamp};
 
 /// The setting that caps a workspace. Zero, or no row, is no cap.
@@ -105,7 +106,7 @@ impl Estimate {
                 .map_or(0, |p| p.to_string().len());
         }
         Self {
-            input: (chars as u64).div_ceil(4) + images * IMAGE_ESTIMATE,
+            input: u64::from(estimated_tokens(chars)) + images * IMAGE_ESTIMATE,
             output: request
                 .max_tokens
                 .map_or(OUTPUT_ESTIMATE, |most| u64::from(most).min(OUTPUT_ESTIMATE)),
@@ -148,53 +149,40 @@ impl Spent {
 /// else the operator's -- the order every setting is resolved in.
 async fn caps_on(pool: &PgPool, workspace: Uuid, agent: Option<Uuid>) -> Result<Caps, sqlx::Error> {
     let nil = Uuid::nil();
-    let rows: Vec<(String, Value)> = sqlx::query_as(
-        "select key, value from setting_overrides \
-         where key in ($4, $5) and model_id = $6 \
-           and ((workspace_id = $1 and agent_id = $6) \
-                or (workspace_id = $2 and agent_id = $6) \
-                or (workspace_id = $2 and agent_id = $3 and key = $5)) \
-         order by (workspace_id = $2)::int + (agent_id = $3 and agent_id <> $6)::int, \
-                  workspace_id",
-    )
-    .bind(PLATFORM_WORKSPACE)
-    .bind(workspace)
-    .bind(agent.unwrap_or(nil))
-    .bind(WORKSPACE_KEY)
-    .bind(AGENT_KEY)
-    .bind(nil)
-    .fetch_all(pool)
-    .await?;
-
-    let mut caps = Caps::default();
-    // Farthest level first, so the nearest is the one left.
-    for (key, value) in rows {
-        let value = value.as_u64().unwrap_or(0);
-        if key == WORKSPACE_KEY {
-            caps.workspace = value;
-        } else {
-            caps.agent = value;
-        }
-    }
-    let Some(agent) = agent else {
-        // Work in no agent's conversation has no agent's cap.
-        caps.agent = 0;
-        return Ok(caps);
+    let (rows, fixed) =
+        crate::model_settings::chosen(pool, workspace, agent, None, &[WORKSPACE_KEY, AGENT_KEY])
+            .await?;
+    // The nearest level's value, leaving out levels nearer than `from`.
+    let nearest = |key: &str, from: i32| {
+        rows.iter()
+            .filter(|(k, _, rank)| k == key && *rank >= from)
+            .min_by_key(|(_, _, rank)| *rank)
+            .and_then(|(_, value, _)| value.as_u64())
+            .unwrap_or(0)
     };
-    let fixed: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select v.settings from agents a {RUNNING_VERSION} where a.id = $1"
-    )))
-    .bind(agent)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(value) = fixed
-        .as_ref()
-        .and_then(|f| f.get(AGENT_KEY))
-        .and_then(Value::as_u64)
-    {
-        caps.agent = value;
-    }
-    Ok(caps)
+    Ok(Caps {
+        // Set for a workspace and never for an agent.
+        workspace: nearest(WORKSPACE_KEY, WORKSPACE_RANK),
+        agent: match agent {
+            Some(agent) if agent != nil => fixed
+                .as_ref()
+                .and_then(|f| f.get(AGENT_KEY))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| nearest(AGENT_KEY, 0)),
+            // Work in no agent's conversation has no agent's cap.
+            _ => 0,
+        },
+    })
+}
+
+/// The caps in force on `workspace` and on one of its agents; zero is none.
+pub async fn in_force(
+    pool: &PgPool,
+    workspace: Uuid,
+    agent: Uuid,
+) -> Result<(u64, u64), sqlx::Error> {
+    let caps = caps_on(pool, workspace, Some(agent)).await?;
+    Ok((caps.workspace, caps.agent))
 }
 
 /// Midnight UTC opening the day `now` is in, and the one closing it.
@@ -263,19 +251,6 @@ async fn spent(
             reserved: whole(agent_reserved),
         },
     ))
-}
-
-/// A count with its thousands separated: `1,204,512`.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// What a cap's hold says: which cap, the figure, and when it lifts.
