@@ -327,7 +327,7 @@ pub async fn run_one(
         Some(u) if !u.is_null() => crate::usage::UsageSource::Reported,
         _ => crate::usage::UsageSource::Unknown,
     };
-    let recorded = crate::usage::UsageStore::record(
+    if let Err(e) = crate::usage::UsageStore::record(
         &usage_store,
         crate::usage::RecordUsage {
             call_key: Uuid::now_v7(),
@@ -369,20 +369,18 @@ pub async fn run_one(
             usage_source: source,
             provider_usage,
             service_tier: None,
+            reservation,
         },
     )
-    .await;
-    match recorded {
-        // Nobody knows what it cost, so the gateway's estimate goes on counting.
-        Ok(()) if source == crate::usage::UsageSource::Unknown => {}
-        Ok(()) => crate::usage::settle(pool, job.workspace_id, reservation).await,
+    .await
+    {
         // Loud, like every other ledger write: the bill is wrong without it.
-        Err(e) => tracing::error!(
+        tracing::error!(
             workspace_id = %job.workspace_id,
             session_id = %session_id,
             error = %e,
             "could not record the session naming's usage"
-        ),
+        );
     }
 
     let raw = completion

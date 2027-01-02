@@ -2,11 +2,12 @@
 -- caps". The caps themselves are settings (`setting_overrides`); these two
 -- tables hold what enforcing them needs to remember.
 
--- Tokens set aside for model calls that have started and are not in the
--- ledger yet. The gateway adds a row before a call and renews it while the
--- call runs; the API deletes it once the call's ledger row is written. A row
--- past `expires_at` counts for nothing, so a gateway or runtime that is lost
--- mid-call holds nothing back for longer than that.
+-- Tokens counted for model calls that are not in the ledger. The gateway adds
+-- a row before a call and renews it while the call runs, and when the call ends
+-- puts what it cost there until midnight UTC; the API deletes the row in the
+-- transaction that writes the call's ledger row. A row past `expires_at` counts
+-- for nothing, so a gateway lost mid-call holds nothing back for longer than
+-- that.
 create table token_reservations (
     id           uuid        primary key,
     workspace_id uuid        not null references workspaces (id) on delete cascade,

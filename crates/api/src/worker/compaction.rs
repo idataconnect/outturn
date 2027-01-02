@@ -553,7 +553,7 @@ impl Worker {
             .and_then(|s| s.account);
         // Whole, not streamed: nothing cuts it and nothing estimates.
         let source = source_of(&provider_usage, false, false);
-        let recorded = self
+        if let Err(e) = self
             .usage
             .record(crate::usage::RecordUsage {
                 call_key: uuid::Uuid::now_v7(),
@@ -598,20 +598,18 @@ impl Worker {
                 usage_source: source,
                 provider_usage,
                 service_tier: None,
+                reservation,
             })
-            .await;
-        match recorded {
-            // Nobody knows what it cost, so the gateway's estimate goes on counting.
-            Ok(()) if source == crate::usage::UsageSource::Unknown => {}
-            Ok(()) => crate::usage::settle(&self.pool, workspace_id, reservation).await,
+            .await
+        {
             // Loud, like the turn path: a ledger write that fails means the
             // bill is wrong.
-            Err(e) => tracing::error!(
+            tracing::error!(
                 workspace_id = %workspace_id,
                 session_id = %session_id,
                 error = %e,
                 "could not record the summary's usage"
-            ),
+            );
         }
 
         tracing::info!(

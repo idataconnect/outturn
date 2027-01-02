@@ -21,22 +21,6 @@ pub const PLATFORM_WORKSPACE: Uuid = outturn_core::model_settings::PLATFORM_WORK
 /// midnight, or after a cap is raised, a held conversation may wait.
 const CAP_REVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Deletes the tokens set aside for a call, now that its row is in the ledger.
-///
-/// After the row rather than with it, so a call is briefly counted twice and
-/// never not at all. Best effort: what is not deleted expires by itself.
-///
-/// Not for a row whose source is `Unknown`. Its zeros count for nothing, and
-/// the reservation holds the gateway's estimate for the day.
-pub async fn settle(pool: &sqlx::PgPool, workspace_id: Uuid, reservation: Option<Uuid>) {
-    let Some(reservation) = reservation else {
-        return;
-    };
-    if let Err(e) = outturn_core::caps::settle(pool, workspace_id, reservation).await {
-        tracing::warn!(error = %e, "could not delete a recorded call's token reservation");
-    }
-}
-
 /// Lifts the holds of daily token caps that no longer apply, and deletes
 /// reservations nobody renewed. Every replica runs it; each hold is lifted
 /// under its workspace's lock, so two at once lift it once.
@@ -156,6 +140,12 @@ pub struct RecordUsage {
     pub usage_source: UsageSource,
     pub provider_usage: Option<serde_json::Value>,
     pub service_tier: Option<String>,
+    /// The tokens the gateway set aside for the call, deleted as this row is
+    /// written. Kept where `usage_source` is `Unknown`: the row's zeros count for
+    /// nothing, and the gateway's estimate goes on counting. Left out of the log,
+    /// being no part of the row.
+    #[serde(skip)]
+    pub reservation: Option<Uuid>,
 }
 
 /// A page of the ledger.

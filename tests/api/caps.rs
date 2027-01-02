@@ -119,6 +119,7 @@ async fn spend(pool: &PgPool, s: &Space, agent: Uuid, session: Uuid, tokens: [i3
             usage_source: outturn::api::usage::UsageSource::Reported,
             provider_usage: None,
             service_tier: None,
+            reservation: None,
         },
     )
     .await
@@ -159,6 +160,10 @@ struct Scripted {
     buffered: bool,
     /// Where set, a stream stays open after its first words until told to end.
     open_until: Option<Arc<tokio::sync::Notify>>,
+    /// Whether a stream declines in place of finishing.
+    refuses: bool,
+    /// Whether a stream fails after its first words.
+    breaks: bool,
 }
 
 impl Scripted {
@@ -223,19 +228,21 @@ impl LlmProvider for Scripted {
                 index: 0,
                 delta: outturn::llm::Delta {
                     content: Some("Hello".into()),
+                    refusal: self.refuses.then(|| "No.".into()),
                     ..Default::default()
                 },
-                finish_reason: Some("stop".into()),
+                finish_reason: (!self.breaks && !self.refuses).then(|| "stop".into()),
             }],
             usage: self.usage(),
             service_tier: None,
         };
         let open_until = self.open_until.clone();
+        let breaks = self.breaks;
         let end = futures::stream::once(async move {
             if let Some(told) = open_until {
                 told.notified().await;
             }
-            None
+            breaks.then_some(Err(ProviderError::Unavailable))
         })
         .filter_map(std::future::ready);
         Ok(futures::stream::iter([Ok(chunk)]).chain(end).boxed())
@@ -272,16 +279,20 @@ fn turn_token(h: &Harness, s: &Space, session: Uuid) -> String {
         .expect("token")
 }
 
-/// Asks the gateway for a model call. The reservation it named, and its body.
-async fn call(app: &axum::Router, route: &str, token: &str) -> (StatusCode, Option<Uuid>, String) {
-    let request = Request::post(route)
+fn model_request(route: &str, token: &str) -> Request<Body> {
+    Request::post(route)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .header(outturn::protocol::TRAFFIC_HEADER, TRAFFIC)
         .body(Body::from(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
         ))
-        .unwrap();
+        .unwrap()
+}
+
+/// Asks the gateway for a model call. The reservation it named, and its body.
+async fn call(app: &axum::Router, route: &str, token: &str) -> (StatusCode, Option<Uuid>, String) {
+    let request = model_request(route, token);
     let response = app.clone().oneshot(request).await.expect("response");
     let status = response.status();
     let reservation = outturn::protocol::reservation_in(response.headers());
@@ -821,7 +832,7 @@ async fn a_turn_that_meets_a_cap_is_held_and_carries_on() {
         "kind": "usage", "round": 0, "endpoint": "scripted", "model": "scripted",
         "paid_by": "operator", "prompt_tokens": 1200, "completion_tokens": 0,
         "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
-        "reservation": reservation,
+        "reservation": reservation, "provider_usage": {},
     });
     // The runtime reports as it goes; here the call is recorded first, so the
     // next one finds the cap reached.
@@ -1046,7 +1057,7 @@ async fn report_a_call_when_the_ledger_fails(h: &Harness, s: &Space, attempts: i
         "kind": "usage", "call_key": Uuid::now_v7(), "round": 0, "endpoint": "scripted",
         "model": "scripted", "paid_by": "operator", "prompt_tokens": 1200,
         "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
-        "reasoning_tokens": 0, "reservation": reservation,
+        "reasoning_tokens": 0, "reservation": reservation, "provider_usage": {},
     });
     report(h, s, &turn, &[usage, done("Hello", None)]).await;
     reservation
@@ -1065,22 +1076,16 @@ async fn a_reservation_is_settled_once_a_retried_row_is_written() {
 }
 
 /// A call whose ledger row is never written goes on counting by its
-/// reservation, until that expires.
+/// reservation until midnight, and not after.
 #[tokio::test]
-async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
+async fn a_row_that_is_never_written_leaves_its_call_counted() {
     let h = harness_or_skip!();
     let s = a_space(&h).await;
     let reservation = report_a_call_when_the_ledger_fails(&h, &s, i64::MAX).await;
     let pool = &h.db.pool;
     assert_eq!(count(pool, "usage_ledger").await, 0);
-    let (id, expires_at): (Uuid, Timestamp) =
-        sqlx::query_as("select id, expires_at from token_reservations")
-            .fetch_one(pool)
-            .await
-            .expect("the reservation is left");
-    assert_eq!(id, reservation);
+    assert_eq!(standing(pool).await, (reservation, 5, true));
 
-    assert!(expires_at > Timestamp::now());
     caps::review(pool, Timestamp::now()).await.unwrap();
     assert_eq!(count(pool, "token_reservations").await, 1);
     sqlx::query("update token_reservations set expires_at = now()")
@@ -1089,6 +1094,111 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
         .unwrap();
     caps::review(pool, Timestamp::now()).await.unwrap();
     assert_eq!(count(pool, "token_reservations").await, 0);
+    finish!(h);
+}
+
+/// A call's ledger row and its reservation are never both there, or neither:
+/// where the reservation cannot be deleted the row is not written, and the next
+/// attempt does both.
+#[tokio::test]
+async fn a_row_is_written_as_its_reservation_goes() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let pool = &h.db.pool;
+    sqlx::raw_sql(
+        "create sequence settle_attempts; \
+         create function refuse_to_settle() returns trigger language plpgsql as $$ begin \
+             if nextval('settle_attempts') < 2 then raise exception 'not now'; end if; \
+             return old; \
+         end $$; \
+         create trigger refuse_to_settle before delete on token_reservations \
+             for each row execute function refuse_to_settle();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    report_a_call_when_the_ledger_fails(&h, &s, 1).await;
+    assert_eq!(count(pool, "usage_ledger").await, 1);
+    assert_eq!(count(pool, "token_reservations").await, 0);
+    finish!(h);
+}
+
+/// Asks a gateway over `provider` for a stream under a cap. Returns the
+/// reservation it names, and its body, unread.
+async fn stream_under_a_cap(h: &Harness, provider: Scripted) -> (Uuid, Body) {
+    let s = a_space(h).await;
+    let session = a_session(h, &s, s.agent).await;
+    cap_workspace(h, &s, 1_000_000).await;
+    let response = gateway_over(h, h.db.pool.clone(), provider)
+        .oneshot(model_request(STREAM, &turn_token(h, &s, session)))
+        .await
+        .expect("response");
+    let id = outturn::protocol::reservation_in(response.headers()).expect("a reservation");
+    (id, response.into_body())
+}
+
+/// A provider that declines has cost something, and the runtime reports no
+/// usage for it.
+#[tokio::test]
+async fn a_call_a_provider_declined_counts_until_midnight() {
+    let h = harness_or_skip!();
+    let (id, body) = stream_under_a_cap(
+        &h,
+        Scripted {
+            refuses: true,
+            ..Scripted::costing(700)
+        },
+    )
+    .await;
+    axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("a refusal is a whole reply");
+    assert_eq!(standing(&h.db.pool).await, (id, 700, true));
+    finish!(h);
+}
+
+/// So has one whose stream breaks partway. It is counted by the time the caller
+/// sees the failure, since the caller may try again.
+#[tokio::test]
+async fn a_call_that_broke_partway_counts_until_midnight() {
+    let h = harness_or_skip!();
+    let (id, body) = stream_under_a_cap(
+        &h,
+        Scripted {
+            breaks: true,
+            ..Scripted::costing(700)
+        },
+    )
+    .await;
+    axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect_err("the stream broke");
+    assert_eq!(standing(&h.db.pool).await, (id, 700, true));
+    finish!(h);
+}
+
+/// And one a runtime stopped reading. Nobody is waiting on that one, so it is
+/// counted shortly afterwards; were it never counted, this would not end.
+#[tokio::test]
+async fn a_call_nobody_read_to_the_end_counts_until_midnight() {
+    let h = harness_or_skip!();
+    let (id, body) = stream_under_a_cap(
+        &h,
+        Scripted {
+            open_until: Some(Arc::default()),
+            ..Scripted::costing(700)
+        },
+    )
+    .await;
+    let mut body = body.into_data_stream();
+    futures::StreamExt::next(&mut body)
+        .await
+        .expect("the first words")
+        .unwrap();
+    drop(body);
+    while standing(&h.db.pool).await != (id, 700, true) {
+        tokio::task::yield_now().await;
+    }
     finish!(h);
 }
 
@@ -1170,6 +1280,20 @@ async fn a_call_counts_what_it_cost_before_it_is_in_the_ledger() {
     }
 }
 
+/// The one reservation there is: its tokens, and whether it counts until the
+/// database's next midnight UTC.
+async fn standing(pool: &PgPool) -> (Uuid, i64, bool) {
+    sqlx::query_as(
+        "select id, tokens, expires_at = \
+             (date_trunc('day', now() at time zone 'utc') + interval '1 day') \
+                 at time zone 'utc' \
+         from token_reservations",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("still counted")
+}
+
 const BUFFERED: &str = "/v1/chat/completions";
 
 /// A provider that never says what a call cost is counted by an estimate, which
@@ -1189,15 +1313,7 @@ async fn a_call_whose_cost_is_never_reported_counts_until_midnight() {
         let app = gateway_over(&h, pool.clone(), silent);
         let (status, reservation, _) = call(&app, route, &turn_token(&h, &s, session)).await;
         assert_eq!(status, StatusCode::OK);
-        let (id, tokens, until_midnight): (Uuid, i64, bool) = sqlx::query_as(
-            "select id, tokens, expires_at = \
-                 (date_trunc('day', now() at time zone 'utc') + interval '1 day') \
-                     at time zone 'utc' \
-             from token_reservations",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("still counted");
+        let (id, tokens, until_midnight) = standing(pool).await;
         assert_eq!(Some(id), reservation);
         // "hi" in and "Hello" out, at four characters to a token.
         assert_eq!(tokens, 3, "{route}");

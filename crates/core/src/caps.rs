@@ -7,7 +7,7 @@
 //!
 //! In core because two tiers need it. The gateway asks before every model call
 //! (`admit`), and the API asks before it hands out a turn (`enforce`), deletes
-//! a call's reservation once its ledger row is written (`settle`), and lifts
+//! a call's reservation as its ledger row is written (`settle`), and lifts
 //! the holds that no longer apply (`review`). In between, when a call ends, the
 //! gateway puts what it cost in the reservation (`measured`).
 //!
@@ -206,11 +206,6 @@ fn day(now: Timestamp) -> (Timestamp, Timestamp) {
     (opens, opens + SignedDuration::from_hours(24))
 }
 
-/// The midnight UTC that closes the day `now` is in.
-pub fn midnight_after(now: Timestamp) -> Timestamp {
-    day(now).1
-}
-
 /// Starts a transaction holding the workspace's lock, so two calls starting at
 /// once cannot both be admitted on what the other had not set aside yet.
 async fn locked(
@@ -233,9 +228,10 @@ async fn locked(
 
 /// What the workspace and the agent have spent and set aside.
 ///
-/// The ledger and the reservations in one statement. `settle` deletes a
-/// reservation after its ledger row is committed, so one snapshot sees a
-/// finished call in at least one of the two, and never in neither.
+/// The ledger and the reservations in one statement. A call's ledger row is
+/// written and its reservation deleted in one transaction, so one snapshot sees
+/// the call in exactly one of the two. The tokens summed are the ones `counted`
+/// adds up.
 async fn spent(
     tx: &mut Transaction<'_, Postgres>,
     workspace: Uuid,
@@ -507,25 +503,19 @@ pub async fn renew(pool: &PgPool, reservation: Uuid) -> Result<(), sqlx::Error> 
 /// it and the API has written it, and the turn may ask for its next call before
 /// then.
 ///
-/// `until` is how long it counts where nothing will settle it, or `None` for as
-/// long as a renewal gives.
-pub async fn measured(
-    pool: &PgPool,
-    reservation: Uuid,
-    tokens: u64,
-    until: Option<Timestamp>,
-) -> Result<(), sqlx::Error> {
+/// It counts until midnight UTC, by the database's clock, unless `settle` deletes
+/// it. Not every call gets a ledger row: a provider can decline, a stream can
+/// break partway, and a runtime can stop reading or be lost.
+pub async fn measured(pool: &PgPool, reservation: Uuid, tokens: u64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update token_reservations \
          set tokens = $2, \
-             expires_at = coalesce($4, \
-                 greatest(expires_at, now() + make_interval(secs => $3))) \
+             expires_at = (date_trunc('day', now() at time zone 'utc') + interval '1 day') \
+                          at time zone 'utc' \
          where id = $1",
     )
     .bind(reservation)
     .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
-    .bind(RESERVED_SECS)
-    .bind(until)
     .execute(pool)
     .await?;
     Ok(())
@@ -534,11 +524,21 @@ pub async fn measured(
 /// Deletes a call's reservation: its ledger row is written, or the call was
 /// never answered and nothing will be. Only one of `workspace`'s, since the id
 /// is what a runtime reported.
-pub async fn settle(pool: &PgPool, workspace: Uuid, reservation: Uuid) -> Result<(), sqlx::Error> {
+///
+/// On an executor the caller holds, so the row is written and this deleted in
+/// one transaction.
+pub async fn settle<'e, E>(
+    executor: E,
+    workspace: Uuid,
+    reservation: Uuid,
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     sqlx::query("delete from token_reservations where id = $1 and workspace_id = $2")
         .bind(reservation)
         .bind(workspace)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(())
 }

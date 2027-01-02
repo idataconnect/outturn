@@ -1222,7 +1222,7 @@ async fn record_test_call(
     } else {
         crate::usage::UsageSource::Unknown
     };
-    let recorded = crate::usage::UsageStore::record(
+    if let Err(e) = crate::usage::UsageStore::record(
         &store,
         crate::usage::RecordUsage {
             call_key: Uuid::now_v7(),
@@ -1247,15 +1247,13 @@ async fn record_test_call(
             usage_source: source,
             provider_usage: usage.is_object().then(|| usage.clone()),
             service_tier: None,
+            reservation,
         },
     )
-    .await;
-    match recorded {
-        // Nobody knows what it cost, so the gateway's estimate goes on counting.
-        Ok(()) if source == crate::usage::UsageSource::Unknown => {}
-        Ok(()) => crate::usage::settle(&state.pool, PLATFORM_WORKSPACE, reservation).await,
+    .await
+    {
         // Loud, like every other ledger write: the bill is wrong without it.
-        Err(e) => tracing::error!(error = %e, "could not record a test call's usage"),
+        tracing::error!(error = %e, "could not record a test call's usage");
     }
 }
 

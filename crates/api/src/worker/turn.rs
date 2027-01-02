@@ -734,7 +734,7 @@ impl Worker {
                                 found
                             }
                         };
-                        let recorded = self
+                        if let Err(e) = self
                             .usage
                             .record(crate::usage::RecordUsage {
                                 // An older runtime sends no key. One made here
@@ -780,21 +780,18 @@ impl Worker {
                                 usage_source: source_of(&provider_usage, partial, estimated),
                                 provider_usage,
                                 service_tier,
+                                reservation,
                             })
-                            .await;
-                        match recorded {
-                            Ok(()) => {
-                                crate::usage::settle(&self.pool, payload.workspace_id, reservation)
-                                    .await
-                            }
+                            .await
+                        {
                             // A ledger write that fails is an operator's
                             // problem, and loud: the bill is wrong.
-                            Err(e) => tracing::error!(
+                            tracing::error!(
                                 job_id = %job_id,
                                 workspace_id = %payload.workspace_id,
                                 error = %e,
                                 "could not record usage"
-                            ),
+                            );
                         }
                     }
                     Ok(ExecuteEvent::Done {

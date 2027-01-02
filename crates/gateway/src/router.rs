@@ -639,9 +639,10 @@ const CAP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 
 /// Tokens set aside for a call in flight, renewed for as long as this is held.
 ///
-/// Dropped without `release`, the renewing stops and the row is left for the
-/// API to delete once the call's ledger row is written, or to expire where that
-/// never happens.
+/// Once the provider has sent something back the call has cost something, and
+/// what it cost is written in the reservation however the call ends: by
+/// `measure`, or after this is dropped where nobody read to the end. A call
+/// dropped before that leaves the estimate, which expires.
 struct Reservation {
     pool: sqlx::PgPool,
     workspace: uuid::Uuid,
@@ -649,6 +650,9 @@ struct Reservation {
     /// The request's input, estimated.
     input: u64,
     renewing: tokio::task::AbortHandle,
+    /// What has come back and is not yet counted; none before anything has, and
+    /// none once it is.
+    tally: std::sync::Mutex<Option<Tally>>,
 }
 
 impl Reservation {
@@ -677,53 +681,74 @@ impl Reservation {
             id,
             input,
             renewing,
+            tally: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn tally(&self) -> std::sync::MutexGuard<'_, Option<Tally>> {
+        self.tally.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes a provider's answer, whole.
+    fn answered(&self, response: &outturn_core::llm::ChatCompletionResponse) {
+        *self.tally() = Some(Tally::of(response));
+    }
+
+    /// Notes that a provider has begun to answer with a stream.
+    fn began(&self) {
+        *self.tally() = Some(Tally::default());
+    }
+
+    /// Notes a piece of a stream.
+    fn add(&self, chunk: &outturn_core::llm::StreamChunk) {
+        if let Some(tally) = self.tally().as_mut() {
+            tally.add(chunk);
         }
     }
 
     /// Counts the call for what it cost, now that it has ended. The caller is
     /// not told that it has until this returns, so its next call is checked
     /// against this one's real cost.
-    ///
-    /// Where that cannot be written, the estimate goes on counting and the call
-    /// is answered as it would have been.
-    async fn measure(&self, tally: &Tally) {
-        self.renewing.abort();
-        let (tokens, until) = match tally.usage {
-            Some(tokens) => (tokens, None),
-            // Cut short with nothing received: nothing is known, and nothing
-            // will be recorded.
-            None if !tally.finished && tally.chars == 0 => return,
-            // The provider never says what it cost, so an estimate is all there
-            // will be. Where the call finished, no ledger row will say either,
-            // and the estimate counts for the rest of the day. Where it was cut
-            // short the runtime estimates, and the API records and settles it.
-            None => (
-                self.input + u64::from(outturn_core::llm::estimated_tokens(tally.chars)),
-                tally
-                    .finished
-                    .then(|| caps::midnight_after(Timestamp::now())),
-            ),
-        };
-        let written = tokio::time::timeout(
-            CAP_CHECK_TIMEOUT,
-            caps::measured(&self.pool, self.id, tokens, until),
-        )
-        .await;
-        let why = match written {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => "the database did not answer in time".to_string(),
-        };
-        tracing::error!(
-            workspace_id = %self.workspace,
-            error = %why,
-            tokens,
-            "could not count what a model call cost; its estimate counts until it is recorded"
-        );
+    async fn measure(&self) {
+        if let Some(counting) = self.counting() {
+            // On a task of its own, so that a caller going away while this waits
+            // does not stop it.
+            let _ = tokio::spawn(counting).await;
+        }
     }
 
-    /// Gives the tokens back at once: no provider answered, so no ledger row
-    /// will be written for this call.
+    /// The writing of what the call cost, the first time it is asked for.
+    ///
+    /// Where it cannot be written, the estimate goes on counting until it
+    /// expires, and the call is answered as it would have been.
+    fn counting(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let tally = self.tally().take()?;
+        self.renewing.abort();
+        // Where the provider has not said, an estimate. If the runtime makes one
+        // as well, for a call cut short, the API records that and deletes this.
+        let tokens = tally.usage.unwrap_or_else(|| {
+            self.input + u64::from(outturn_core::llm::estimated_tokens(tally.chars))
+        });
+        let (pool, workspace, id) = (self.pool.clone(), self.workspace, self.id);
+        Some(async move {
+            let written =
+                tokio::time::timeout(CAP_CHECK_TIMEOUT, caps::measured(&pool, id, tokens)).await;
+            let why = match written {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "the database did not answer in time".to_string(),
+            };
+            tracing::error!(
+                workspace_id = %workspace,
+                error = %why,
+                tokens,
+                "could not count what a model call cost; its estimate counts until it expires"
+            );
+        })
+    }
+
+    /// Gives the tokens back at once: no provider answered, so the call cost
+    /// nothing.
     async fn release(self) {
         if let Err(e) = caps::settle(&self.pool, self.workspace, self.id).await {
             tracing::warn!(error = %e, "could not release a call's token reservation");
@@ -734,6 +759,12 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.renewing.abort();
+        // Begun and not read to its end, so nothing else will count it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Some(counting) = self.counting()
+        {
+            runtime.spawn(counting);
+        }
     }
 }
 
@@ -746,8 +777,6 @@ struct Tally {
     usage: Option<u64>,
     /// Characters of output: words, thinking and the arguments of calls.
     chars: usize,
-    /// Whether the model said it had finished, rather than being cut short.
-    finished: bool,
 }
 
 impl Tally {
@@ -781,7 +810,6 @@ impl Tally {
         Self {
             usage: response.usage.as_ref().map(caps::counted),
             chars,
-            finished: true,
         }
     }
 
@@ -809,7 +837,6 @@ impl Tally {
                 .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
                 .map(|arguments| arguments.chars().count())
                 .sum::<usize>();
-            self.finished |= choice.finish_reason.is_some();
         }
     }
 }
@@ -1101,7 +1128,8 @@ async fn chat_completions(
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
                 if let Some(reservation) = &reservation {
-                    reservation.measure(&Tally::of(&response)).await;
+                    reservation.answered(&response);
+                    reservation.measure().await;
                 }
                 // The same two the streamed path sets. A caller that does not
                 // stream still has to write a ledger row, and it cannot name
@@ -1397,19 +1425,38 @@ async fn chat_completions_stream(
                 passed
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
-                let tally = Arc::new(std::sync::Mutex::new(Tally::default()));
-                let adding = Arc::clone(&tally);
-                let body = chunks.map(move |chunk| match chunk {
-                    Ok(chunk) => {
-                        adding.lock().unwrap_or_else(|e| e.into_inner()).add(&chunk);
-                        serde_json::to_string(&chunk)
-                            .map(|mut line| {
-                                line.push('\n');
-                                axum::body::Bytes::from(line)
-                            })
-                            .map_err(|e| std::io::Error::other(e.to_string()))
+                let reserved = reservation.as_ref().map(|r| r.id);
+                let reservation = reservation.map(Arc::new);
+                if let Some(reservation) = &reservation {
+                    reservation.began();
+                }
+                let adding = reservation.clone();
+                let body = chunks.then(move |chunk| {
+                    let reservation = adding.clone();
+                    async move {
+                        match chunk {
+                            Ok(chunk) => {
+                                if let Some(reservation) = &reservation {
+                                    reservation.add(&chunk);
+                                }
+                                serde_json::to_string(&chunk)
+                                    .map(|mut line| {
+                                        line.push('\n');
+                                        axum::body::Bytes::from(line)
+                                    })
+                                    .map_err(|e| std::io::Error::other(e.to_string()))
+                            }
+                            // The body ends here, and the tail below is never
+                            // reached. Counted before the caller sees it, since
+                            // the caller may try again.
+                            Err(e) => {
+                                if let Some(reservation) = &reservation {
+                                    reservation.measure().await;
+                                }
+                                Err(std::io::Error::other(e.to_string()))
+                            }
+                        }
                     }
-                    Err(e) => Err(std::io::Error::other(e.to_string())),
                 });
 
                 // Ends the moment a stop is seen, whether or not a chunk is
@@ -1422,16 +1469,13 @@ async fn chat_completions_stream(
                 let body = body.take_until(stopped(&stop_rx));
 
                 let rx = stop_rx.clone();
-                let reserved = reservation.as_ref().map(|r| r.id);
                 // The reservation is held by the tail, so it is renewed until
                 // the last of the reply is sent or nobody is reading it. The
                 // caller reads to the end of the body, so what the call cost is
                 // counted before the caller goes on.
                 let tail = futures::stream::once(async move {
                     if let Some(reservation) = &reservation {
-                        let tally =
-                            std::mem::take(&mut *tally.lock().unwrap_or_else(|e| e.into_inner()));
-                        reservation.measure(&tally).await;
+                        reservation.measure().await;
                     }
                     let stop = rx.borrow().clone();
                     trailer(pending, stop).map(Ok)

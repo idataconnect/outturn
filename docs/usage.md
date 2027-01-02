@@ -203,16 +203,21 @@ independently, so work goes ahead only while it is under both. The code is
   token, less what the conversation's last call had cached, plus up to 2,048
   for the answer. When the call ends the gateway puts what it cost there
   instead, before the caller sees the end of it, so a turn's next call is checked
-  against it. The API deletes the reservation once the call's ledger row is
-  written, so a call is briefly counted twice and never not at all. A row that
-  could not be written leaves its reservation to expire. The gateway renews a
-  reservation while its call runs, and one that is not renewed for two minutes
-  stops counting, by the database's clock -- which is how long a lost pod can hold tokens back.
-- **A provider that reports no usage** is counted by an estimate too: the input
-  as above, and the output as it was written. No ledger row will say what such a
-  call cost, so its reservation stands until midnight UTC, and the hold describes
-  it as set aside for a call in progress. A call that was cut short is recorded
-  with the runtime's own estimate and settled as any other.
+  against it. The API deletes the reservation in the transaction that writes the
+  call's ledger row, so a call is counted in one or the other and never in both.
+  While a call runs the gateway renews its reservation. One that is not renewed
+  for two minutes stops counting, by the database's clock, which is how long a
+  lost gateway can hold tokens back.
+- **A call that never gets a ledger row** counts all the same, once its provider
+  has sent anything back. Its reservation stands at what it cost until midnight
+  UTC. That is a provider that declined, a stream that broke partway, a runtime
+  that stopped reading or was lost, and a row that could not be written. Most
+  calls that are cut short are recorded, with the provider's figures or the
+  runtime's estimate, and then the row is what counts.
+- **A provider that reports no usage** is counted by an estimate: the input as
+  above, and the output as it was written. No row will say what such a call cost,
+  so that stands until midnight UTC too. In either case the hold describes the
+  tokens as set aside for calls in progress.
 - **A call is allowed while the total is under the cap**, whether or not its own
   estimate would fit. So each turn can take the total past the cap by the one
   call it has in flight and no more, and a cap smaller than a single call still
