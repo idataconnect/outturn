@@ -1818,9 +1818,10 @@ struct StopRequest {
     reason: String,
 }
 
-/// Has the turns a daily token cap parked meet a stop just taken, so that they
-/// latch like any other. The stop stands whether or not this works: what it
-/// misses is a turn that carries on once both holds have lifted.
+/// Queues the turns a daily token cap parked, so that they meet a stop just
+/// taken and latch like any other queued turn. The stop stands whether or not
+/// this works: what it misses is a turn that carries on once both holds have
+/// lifted.
 async fn give_back_capped(state: &ApiState, stop: &super::inhibitor::Inhibitor) {
     if let Err(e) = outturn_core::caps::give_back_to_a_stop(&state.pool, &stop.scope).await {
         tracing::error!(

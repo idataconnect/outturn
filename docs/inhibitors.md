@@ -297,8 +297,8 @@ that restarted it is that list with two entries.
 A workspace hold does not latch its sessions when it is taken. Each session
 latches as it next tries to run, which means a workspace with fifty
 conversations has fifty latches only if all fifty were attempted while the hold
-was on. A turn a daily token cap had parked counts as attempted: taking the stop
-gives it back to the queue, so that it meets the stop and latches.
+was on. Taking a stop puts the turns a daily token cap had parked back in the
+queue, so that they are attempted too.
 
 This is the right trade -- nothing walks a workspace's sessions on a write, and
 a conversation nobody touched needs no restarting -- but it makes the earlier
@@ -448,9 +448,11 @@ first and looks for parked turns second; a turn parks first and looks for its
 hold second, and gives itself back where there is none. One of the two always
 sees the other.
 
-A stop over a cap is a stop. It latches the sessions it refuses, and those whose
-turns the cap had already parked, and they stay stopped whichever of the two
-lifts first.
+A stop over a cap is a stop. It latches the sessions it refuses, and they stay
+stopped whichever of the two lifts first. Turns the cap had already parked are
+queued again when the stop is taken, and latch as a runtime asks for them. One
+that none has asked for by the time the stop is released goes back to waiting for
+the cap. Any queued turn can miss a short stop in the same way.
 
 ## Rate limits take inhibitors
 
