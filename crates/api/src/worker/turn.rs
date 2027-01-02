@@ -12,8 +12,8 @@ use outturn_core::storage::stored;
 use crate::chat::Usage;
 
 use super::projection::{
-    answered, keep_signatures, marked, projected_with_sources, repeated, signed_replies, up_to,
-    without_gate_mark,
+    PAUSED_MARK, answered, keep_signatures, marked, projected_for, repeated, signed_replies,
+    steers_of, up_to, without_gate_mark,
 };
 use super::{ChatTurnPayload, Prepared, Worker};
 
@@ -52,6 +52,12 @@ pub(crate) struct TurnOutcome {
     /// stopped is part of the conversation, and `replies_to` means the resumed
     /// turn takes that reply back rather than orphaning it.
     pub(crate) awaiting_approval: bool,
+    /// Why this turn is being kept until a hold lifts by itself, where a daily
+    /// token cap refused its next model call. Kept as an approval's is.
+    paused: Option<String>,
+    /// The messages taken mid-turn that a model went on to read. The rest of
+    /// those the reply took reached none.
+    read: Vec<Uuid>,
     content: String,
     /// Tool calls the agent made, in order, each with the model's own label.
     tools: Vec<serde_json::Value>,
@@ -336,8 +342,8 @@ impl Worker {
         // a queue -- the person who triggered a hold is usually the person who can
         // lift it, and sending them elsewhere to do it loses the thread.
         //
-        // Absent when the hold is anything else: a spend cap and an operator's
-        // stop are held the same way and neither is answerable here.
+        // Absent when the hold is anything else: a daily token cap and an operator's
+        // stop are holds too and neither is answerable here.
         let pending = self
             .actions
             .approval_on_session(payload.workspace_id, payload.session_id)
@@ -359,6 +365,13 @@ impl Worker {
             .await
             .ok()
             .flatten();
+        // Or only daily token caps, which the reader is told by when it will
+        // continue. Read from the holds, since `why` is words.
+        let capped_only = self
+            .inhibitors
+            .covering(payload.workspace_id, payload.agent_id, payload.session_id)
+            .await
+            .is_ok_and(|holds| outturn_core::caps::only_caps(&holds));
 
         self.tell(
             payload.workspace_id,
@@ -373,6 +386,7 @@ impl Worker {
                 "resumable": resumable,
                 "approval": pending,
                 "asleep": asleep,
+                "capped_only": capped_only,
             }),
         )
         .await;
@@ -414,6 +428,10 @@ impl Worker {
         // Chunks are cut wherever the network cut them, which can be inside
         // a character; see `outturn_core::utf8`.
         let mut decoder = outturn_core::utf8::Decoder::new();
+        // Messages taken mid-turn: those a model has read, and those handed to
+        // the guest since its last model call.
+        let mut read: Vec<Uuid> = Vec::new();
+        let mut unread: Vec<Uuid> = Vec::new();
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.map_err(|e| anyhow::anyhow!("{e}"))?;
             decoder.push(&bytes, &mut buffer)?;
@@ -426,8 +444,27 @@ impl Worker {
                     continue;
                 }
 
-                match serde_json::from_str::<ExecuteEvent>(&line) {
+                let event = serde_json::from_str::<ExecuteEvent>(&line);
+                // Anything a model call produces means the messages before it
+                // were sent with that call. A call a cap refused produces
+                // nothing. A look at an image is not sent the conversation.
+                if matches!(
+                    &event,
+                    Ok(ExecuteEvent::Delta { .. }
+                        | ExecuteEvent::Reasoning { .. }
+                        | ExecuteEvent::Writing { .. }
+                        | ExecuteEvent::Tool { .. })
+                ) || matches!(
+                    &event,
+                    Ok(ExecuteEvent::Usage { traffic_type, .. })
+                        if traffic_type.as_deref() != Some(outturn_core::vision::TRAFFIC_TYPE)
+                ) {
+                    read.append(&mut unread);
+                }
+
+                match event {
                     Ok(ExecuteEvent::Absorbed { ids }) => {
+                        unread.extend(&ids);
                         // Where the reply changed course. The stored text is
                         // untouched -- it is still what streamed -- but the
                         // reader is shown the message here, splitting the
@@ -679,6 +716,7 @@ impl Worker {
                         service_tier,
                         partial,
                         estimated,
+                        reservation,
                     }) => {
                         // Written the moment the call is known to have cost
                         // something, not when the turn ends: a turn that fails
@@ -742,6 +780,7 @@ impl Worker {
                                 usage_source: source_of(&provider_usage, partial, estimated),
                                 provider_usage,
                                 service_tier,
+                                reservation,
                             })
                             .await
                         {
@@ -766,6 +805,7 @@ impl Worker {
                         model,
                         held,
                         awaiting_approval,
+                        suspended,
                         signed,
                     }) => {
                         // Latched here, where generation actually stopped,
@@ -781,8 +821,12 @@ impl Worker {
                         // leave the conversation stopped after the yes -- with
                         // the hold released, the turn resumed, and the session
                         // refusing to run it.
+                        //
+                        // Nor is one a daily token cap paused, whose hold lifts
+                        // by itself: the turn is parked and carries on then.
                         if let Some(reason) = &held
                             && !awaiting_approval
+                            && !suspended
                         {
                             // Fails the turn rather than logging and carrying
                             // on, which is what the latch at preparation does
@@ -806,6 +850,8 @@ impl Worker {
 
                         return Ok(TurnOutcome {
                             awaiting_approval,
+                            paused: held.filter(|_| suspended),
+                            read,
                             content,
                             tools,
                             connections,
@@ -828,6 +874,7 @@ impl Worker {
                     Ok(ExecuteEvent::Failed {
                         message,
                         held,
+                        suspended,
                         terminal,
                         refusal,
                     }) => {
@@ -836,7 +883,12 @@ impl Worker {
                         // because the bail is what retries it -- and a retry
                         // that finds the hold released would run the work the
                         // hold existed to prevent.
-                        if let Some(reason) = &held {
+                        //
+                        // A suspension latches nothing: the retry finds its
+                        // hold and is parked, or finds it lifted and runs.
+                        if let Some(reason) = &held
+                            && !suspended
+                        {
                             self.chat
                                 .stop_session(payload.session_id, reason)
                                 .await
@@ -969,7 +1021,9 @@ impl Worker {
                 // did the thing they were asked to do and the conversation
                 // stayed dead.
                 //
-                // Only a suspended hold counts. Two stops are still a stop.
+                // Only a suspended hold counts, and not a daily token cap's,
+                // which is the workspace's state as the stop is. Two stops are
+                // still a stop.
                 //
                 // Through `should_latch` rather than inline: the branch here is
                 // unreachable from a test without a live worker, and a copy of
@@ -1046,6 +1100,44 @@ impl Worker {
         }
     }
 
+    /// Gives a turn just parked back to the queue where nothing holds it, or
+    /// where a stop now does.
+    ///
+    /// A cap's hold is lifted by a loop, not by somebody reading the
+    /// conversation, so it can be lifted between a turn being refused and being
+    /// parked. Whoever lifts a hold deletes it first and looks for parked turns
+    /// second, so either they find this one or this finds no hold.
+    ///
+    /// A stop can arrive in the same gap, and the turn has to meet it to latch
+    /// its session. Whoever takes one looks for parked turns afterwards, for
+    /// the same reason (`caps::give_back_to_a_stop`).
+    pub(crate) async fn resume_if_free(&self, payload: &ChatTurnPayload) {
+        let resumed = async {
+            let holds = self
+                .inhibitors
+                .covering(payload.workspace_id, payload.agent_id, payload.session_id)
+                .await?;
+            if holds.is_empty() || crate::inhibitor::should_latch(&crate::inhibitor::decide(holds))
+            {
+                jobs::resume_parked(
+                    &self.pool,
+                    payload.workspace_id,
+                    None,
+                    Some(payload.session_id),
+                )
+                .await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = resumed.await {
+            tracing::warn!(
+                session_id = %payload.session_id,
+                error = %e,
+                "could not check what a parked turn is held by"
+            );
+        }
+    }
+
     /// Everything a turn needs before it can run.
     ///
     /// All of it touches the database -- the agent, the transcript, the egress
@@ -1081,6 +1173,24 @@ impl Worker {
             return Ok(Prepared::Nothing);
         }
 
+        // A cap the last call reached has taken no hold yet, because nothing
+        // has asked for another. Not fatal: the gateway asks again before
+        // every call this turn makes.
+        if let Err(e) = outturn_core::caps::enforce(
+            &self.pool,
+            payload.workspace_id,
+            payload.agent_id,
+            Timestamp::now(),
+        )
+        .await
+        {
+            tracing::error!(
+                workspace_id = %payload.workspace_id,
+                error = %e,
+                "could not check the daily token caps for a turn"
+            );
+        }
+
         // Before anything is read or written for this turn. A hold that
         // arrives while a turn is being prepared is one the next turn catches;
         // a hold checked after the work is done has already paid for it.
@@ -1105,6 +1215,7 @@ impl Worker {
                 .await
                 .map_err(|e| anyhow::anyhow!("history: {e}"))?;
         }
+        let steers = steers_of(&history.messages, payload.message_id);
         let history = up_to(history.messages, payload.message_id);
 
         // Resolved for whoever sent the prompt: an asker's rule carries their
@@ -1365,7 +1476,7 @@ impl Worker {
         // Sources come from the unmarked projection: `marked` inserts its one
         // entry immediately before the final message, which is past anything a
         // summary cuts at, so the indices a cut uses mean the same in both.
-        let (projected, mut sources) = projected_with_sources(&history);
+        let (projected, mut sources) = projected_for(&history, Some(payload.message_id), &steers);
         let (projected, sending) = answered(projected, &gates, &granted, &held, Some(&mut sources));
         let held_calls: Vec<outturn_core::egress::held::HeldCall> = waiting
             .iter()
@@ -1672,13 +1783,32 @@ impl Worker {
             .parts
             .iter()
             .any(|p| matches!(p, crate::chat::parts::Part::Reasoning { .. }));
-        let mut metadata = if reply.tools.is_empty() && !thought {
-            serde_json::json!({})
-        } else if reply.tools.is_empty() {
-            serde_json::json!({ "parts": reply.parts })
+        // A paused reply records where it took a message, for the turn that
+        // carries on from it. Not one that reached no model: that is offered
+        // again, and is then part of the reply that answers it.
+        let mut parts = reply.parts.clone();
+        let mut took = false;
+        if reply.paused.is_some() {
+            parts.retain(|p| match p {
+                crate::chat::parts::Part::Steer { id } => {
+                    reply.read.iter().any(|read| read.to_string() == *id)
+                }
+                _ => true,
+            });
+            took = parts
+                .iter()
+                .any(|p| matches!(p, crate::chat::parts::Part::Steer { .. }));
+        }
+        let mut metadata = if !reply.tools.is_empty() {
+            serde_json::json!({ "tool_calls": reply.tools, "parts": parts })
+        } else if thought || took {
+            serde_json::json!({ "parts": parts })
         } else {
-            serde_json::json!({ "tool_calls": reply.tools, "parts": reply.parts })
+            serde_json::json!({})
         };
+        if reply.paused.is_some() {
+            metadata[PAUSED_MARK] = serde_json::json!(true);
+        }
         // Whose own keys this reply's requests carried, for everybody reading
         // the session to see (docs/user-credentials.md, *Several people in one
         // session*).
@@ -1759,7 +1889,23 @@ impl Worker {
                 Err(jobs::JobError::NotFound) => return Err(LeaseLost.into()),
                 Err(other) => return Err(other.into()),
             }
-        } else if reply.awaiting_approval {
+        } else if reply.awaiting_approval || reply.paused.is_some() {
+            // What a paused reply took and no model read is offered to the
+            // attempt that carries on. It was handed over on the call before the
+            // refused one. What a model did read stays taken: that attempt is
+            // shown it where it was read, and given it again would act on it
+            // twice.
+            if reply.paused.is_some() {
+                sqlx::query(
+                    "update agent_messages set absorbed_by = null \
+                     where absorbed_by = $1 and session_id = $2 and id <> all($3)",
+                )
+                .bind(reply_id)
+                .bind(payload.session_id)
+                .bind(&reply.read)
+                .execute(&mut *tx)
+                .await?;
+            }
             match jobs::park_on(&mut *tx, job_id, lease_token).await? {
                 jobs::Parked::Parked => parked = true,
                 // The lease lapsed and another pod holds this turn. Its
@@ -1768,7 +1914,7 @@ impl Worker {
                 jobs::Parked::NotHeld => {
                     tracing::warn!(
                         job_id = %job_id,
-                        "a turn waiting on an approval no longer holds its lease"
+                        "a turn waiting on a hold no longer holds its lease"
                     );
                     return Err(LeaseLost.into());
                 }
@@ -1794,7 +1940,8 @@ impl Worker {
             tracing::info!(
                 job_id = %job_id,
                 session_id = %payload.session_id,
-                "a turn is waiting on an approval and was kept"
+                reason = reply.paused.as_deref().unwrap_or("an approval"),
+                "a turn is waiting on a hold and was kept"
             );
             // And the reader is told, which nothing else does from here:
             // `announce_hold` fires when a turn is *refused* at preparation,
@@ -1807,8 +1954,15 @@ impl Worker {
             // are words from inside this platform; whoever is watching is a
             // person who asked for something and is being told why it
             // stopped.
-            self.announce_hold(&payload, "Paused: this needs somebody to approve it", true)
-                .await;
+            let why = reply
+                .paused
+                .as_deref()
+                .filter(|_| !reply.awaiting_approval)
+                .unwrap_or("Paused: this needs somebody to approve it");
+            self.announce_hold(&payload, why, true).await;
+            if reply.paused.is_some() {
+                self.resume_if_free(&payload).await;
+            }
         } else if stopped && reply.awaiting_approval {
             // Stopped after raising an approval, which is still open and can
             // now be answered. A card or an inbox read while the turn ran shows

@@ -352,6 +352,7 @@ fn model_call(workspace_id: Uuid) -> outturn::api::usage::RecordUsage {
         usage_source: outturn::api::usage::UsageSource::Reported,
         provider_usage: None,
         service_tier: None,
+        reservation: None,
     }
 }
 

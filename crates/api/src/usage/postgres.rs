@@ -8,8 +8,8 @@ use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 use super::{
-    RecordUsage, UsageBucket, UsageEntry, UsageError, UsagePage, UsageSlice, UsageStore,
-    UsageSummary, UsageTotals,
+    RecordUsage, UsageBucket, UsageEntry, UsageError, UsagePage, UsageSlice, UsageSource,
+    UsageStore, UsageSummary, UsageTotals,
 };
 
 /// How long a ledger insert may take, and how long the export waits for one.
@@ -127,6 +127,13 @@ impl PostgresUsageStore {
         .bind(e.call_key)
         .execute(&mut *tx)
         .await?;
+        // With the row, so that the call is counted once throughout: by its
+        // reservation until this commits, and by the ledger from then on.
+        if let Some(reservation) = e.reservation
+            && e.usage_source != UsageSource::Unknown
+        {
+            outturn_core::caps::settle(&mut *tx, e.workspace_id, reservation).await?;
+        }
         tx.commit().await?;
         if written.rows_affected() == 0 {
             tracing::info!(

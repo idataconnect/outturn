@@ -108,6 +108,9 @@ pub struct CallUsage {
     /// The numbers are this host's estimate, because the stream was cut
     /// before the provider reported anything.
     pub estimated: bool,
+    /// The tokens the gateway set aside for the call, for the API to delete
+    /// once the call is in the ledger.
+    pub reservation: Option<uuid::Uuid>,
 }
 
 /// Reports each model call's cost as it completes.
@@ -417,10 +420,13 @@ pub struct AgentHost {
     cancelled: bool,
     /// Why a hold cut this turn, where one did.
     held: Option<String>,
+    /// Whether that hold lifts by itself, as a daily token cap's does: the
+    /// session is not latched, and the turn carries on when it lifts.
+    suspended: bool,
     /// Whether what stopped it is a question somebody will answer.
     ///
-    /// The difference decides whether the session latches. A spend cap or an
-    /// operator's stop is meant to need a person to lift it; an approval is
+    /// The difference decides whether the session latches. An operator's
+    /// stop is meant to need a person to lift it; an approval is
     /// lifted *by* being answered, and latching would leave the conversation
     /// stopped after the yes.
     awaiting_approval: bool,
@@ -526,6 +532,8 @@ impl AgentHost {
 pub struct HeldError {
     /// Why a hold cut this turn, where one did.
     pub held: Option<String>,
+    /// Whether that hold lifts by itself. See `ExecuteEvent::Done`.
+    pub suspended: bool,
     pub error: anyhow::Error,
     /// Whether a model reply that could not be used is what ended it. Read
     /// from the host rather than from the error: the failure reaches the
@@ -540,6 +548,7 @@ impl HeldError {
     fn new(held: Option<String>, error: anyhow::Error) -> Self {
         Self {
             held,
+            suspended: false,
             error,
             malformed_reply: false,
             refused: None,

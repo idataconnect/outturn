@@ -240,6 +240,7 @@ pub async fn take(
                 // hold.
                 Ok(crate::worker::Prepared::Park) => {
                     let _ = jobs::park(&state.pool, handle.job.id, handle.job.lease_token).await;
+                    worker.resume_if_free(&payload).await;
                     continue;
                 }
                 Ok(crate::worker::Prepared::Run(request)) => {

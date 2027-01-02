@@ -40,6 +40,23 @@ pub const DID_NOT_COMPLETE: &str = "did-not-complete";
 /// neither, which releases a claimed write -- also right for one never sent.
 pub const NOT_SENT: &str = "not-sent";
 
+/// A daily token cap refused the call: nothing was asked of a provider, and the
+/// body says which cap and when it lifts. Said on the buffered route's 429; the
+/// streaming route says it in its last line.
+pub const HELD: &str = "held";
+
+/// Names the tokens set aside for this call (`crate::caps`), on a response to
+/// one. Whoever writes the call's ledger row deletes them once it is written.
+pub const RESERVATION_HEADER: &str = "x-outturn-reservation";
+
+/// The reservation a response names, where it names one.
+pub fn reservation_in(headers: &axum::http::HeaderMap) -> Option<uuid::Uuid> {
+    headers
+        .get(RESERVATION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
 /// What a caller makes of a failed response from the gateway: its body, which
 /// is already the sentence `failure_message` wrote, passed on as it is -- a
 /// status in front of it adds nothing a person can use. An empty body says

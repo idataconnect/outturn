@@ -1818,6 +1818,20 @@ struct StopRequest {
     reason: String,
 }
 
+/// Queues the turns a daily token cap parked, so that they meet a stop just
+/// taken and latch like any other queued turn. The stop stands whether or not
+/// this works: what it misses is a turn that carries on once both holds have
+/// lifted.
+async fn give_back_capped(state: &ApiState, stop: &super::inhibitor::Inhibitor) {
+    if let Err(e) = outturn_core::caps::give_back_to_a_stop(&state.pool, &stop.scope).await {
+        tracing::error!(
+            inhibitor_id = %stop.id,
+            error = %e,
+            "could not stop the turns a daily token cap had parked"
+        );
+    }
+}
+
 async fn stop_workspace(
     State(state): State<Arc<ApiState>>,
     headers: axum::http::HeaderMap,
@@ -1835,6 +1849,7 @@ async fn stop_workspace(
             held_by: claims.subject.to_string(),
         })
         .await?;
+    give_back_capped(&state, &held).await;
     tracing::warn!(
         workspace_id = %claims.workspace_id,
         actor = %claims.subject,
@@ -1866,6 +1881,7 @@ async fn stop_agent(
             held_by: claims.subject.to_string(),
         })
         .await?;
+    give_back_capped(&state, &held).await;
     tracing::warn!(
         workspace_id = %claims.workspace_id,
         agent_id = %agent_id,

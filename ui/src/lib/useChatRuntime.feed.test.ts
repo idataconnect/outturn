@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, NetworkError } from './api'
 import { loadHistory, pollEvents } from './chat'
+import { heldEnding } from './heldEnding'
 import { useChatRuntime } from './useChatRuntime'
 
 // What the hook handed the runtime last: the messages the thread would draw.
@@ -14,7 +15,8 @@ vi.mock('@assistant-ui/react', () => ({
   },
 }))
 
-vi.mock('./chat', () => ({
+vi.mock('./chat', async (original) => ({
+  ...(await original<typeof import('./chat')>()),
   sendMessage: vi.fn(),
   loadHistory: vi.fn(),
   pollEvents: vi.fn(() => new Promise(() => {})),
@@ -136,5 +138,127 @@ describe('earlier messages', () => {
     const { result } = renderHook(() => useChatRuntime('s1'))
     await act(async () => {})
     expect(result.current.loadEarlier).toBeUndefined()
+  })
+})
+
+describe('the line over a held conversation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  const capped =
+    'The daily token cap for this workspace is reached: 535 tokens used today, of 500 allowed. ' +
+    'It lifts at 00:00 UTC on Friday 1 January'
+  const tokens = ' \u2014 it will automatically continue once more tokens are available.'
+  const sorted = ' \u2014 it will carry on by itself once this is sorted.'
+
+  async function line() {
+    const { result } = renderHook(() => useChatRuntime('s1'))
+    await vi.waitFor(() => expect(result.current.held).not.toBeNull())
+    const held = result.current.held!
+    return held.message + heldEnding(held)
+  }
+
+  // The same message either way: the ending follows the flag, not the words.
+  it.each([
+    [true, tokens],
+    [false, sorted],
+  ])('ends by what holds it when the hold arrives live (caps only: %s)', async (only, ending) => {
+    vi.mocked(loadHistory).mockResolvedValue(history as never)
+    vi.mocked(pollEvents)
+      .mockResolvedValueOnce({
+        cursor: 'c2',
+        events: [
+          {
+            id: 'e1',
+            kind: 'chat.held',
+            payload: { message: capped, resumable: true, approval: null, asleep: null, capped_only: only },
+          },
+        ],
+      } as never)
+      .mockImplementation(() => new Promise(() => {}))
+    expect(await line()).toBe(capped + ending)
+  })
+
+  it.each([
+    [true, tokens],
+    [false, sorted],
+  ])('ends the same way after a reload (caps only: %s)', async (only, ending) => {
+    vi.mocked(loadHistory).mockResolvedValue({ ...history, capped, capped_only: only } as never)
+    vi.mocked(pollEvents).mockImplementation(() => new Promise(() => {}))
+    expect(await line()).toBe(capped + ending)
+  })
+
+  const start = {
+    id: 'e1',
+    kind: 'chat.message',
+    payload: { id: 'a1', role: 'assistant', content: '', metadata: {}, delta_next: 0, replies_to: 'u1' },
+  }
+  const hold = (payload: object) => ({
+    id: 'e2',
+    kind: 'chat.held',
+    payload: { message: capped, resumable: true, capped_only: true, ...payload },
+  })
+
+  /** Loads a conversation already held as `loaded` says, delivers one batch,
+   *  and returns the hold shown after it. */
+  async function heldAfter(loaded: object, events: object[]) {
+    vi.mocked(loadHistory).mockResolvedValue({ ...history, ...loaded } as never)
+    let deliver!: (batch: unknown) => void
+    vi.mocked(pollEvents)
+      .mockImplementationOnce(() => new Promise((resolve) => (deliver = resolve as never)))
+      .mockImplementation(() => new Promise(() => {}))
+    const { result } = renderHook(() => useChatRuntime('s1'))
+    await vi.waitFor(() => expect(result.current.held).not.toBeNull())
+    await vi.waitFor(() => expect(deliver).toBeDefined())
+    await act(async () => deliver({ cursor: 'c2', events }))
+    await vi.waitFor(() => expect(pollEvents).toHaveBeenCalledTimes(2))
+    return result.current.held
+  }
+  const byACap = { capped, capped_only: true }
+
+  it('goes when a turn starts after the hold, with nobody having pressed anything', async () => {
+    expect(await heldAfter(byACap, [start])).toBeNull()
+  })
+
+  it('goes when a turn is tried again after the hold', async () => {
+    const retry = { id: 'e1', kind: 'chat.retry', payload: { message_id: 'a1', replies_to: 'u1' } }
+    expect(await heldAfter(byACap, [retry])).toBeNull()
+  })
+
+  it('goes when the hold and the turn after it arrive together', async () => {
+    expect(await heldAfter(byACap, [hold({}), start])).toBeNull()
+  })
+
+  it('stays when the turn started before the hold', async () => {
+    expect(await heldAfter(byACap, [start, hold({})])).toMatchObject({ message: capped })
+  })
+
+  it('gives way to another hold taken after the turn started', async () => {
+    const other = hold({ message: 'stopped by the operator', resumable: false, capped_only: false })
+    expect(await heldAfter(byACap, [hold({}), start, other])).toMatchObject({
+      message: 'stopped by the operator',
+      resumable: false,
+      cappedOnly: false,
+    })
+  })
+
+  it('stays for a message that is not the start of a turn', async () => {
+    const note = { ...start, payload: { ...start.payload, replies_to: null } }
+    expect(await heldAfter(byACap, [note])).toMatchObject({ message: capped })
+  })
+
+  it('leaves an approval and a sleep that still apply', async () => {
+    const approval = { id: 'i1' }
+    expect(await heldAfter({ awaiting: approval }, [start])).toMatchObject({ approval })
+    vi.clearAllMocks()
+    const asleep = { until: '2027-01-02T00:00:00Z', reason: 'waiting' }
+    expect(await heldAfter({ asleep }, [start])).toMatchObject({ asleep })
+  })
+
+  it('says to answer an approval, and to send a message after a stop', () => {
+    const hold = { message: 'm', resumable: true, cappedOnly: true }
+    expect(heldEnding({ ...hold, approval: {} as never })).toMatch(/as soon as somebody answers/)
+    expect(heldEnding({ ...hold, resumable: false })).toMatch(/send a message/)
   })
 })

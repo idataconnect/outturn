@@ -243,6 +243,10 @@ export type History = {
   } | null
   /** Whether the agent is asleep, for the same reason. */
   asleep?: Asleep | null
+  /** Which daily token cap a parked turn is held under, and when it lifts. */
+  capped?: string | null
+  /** Whether token caps are all that holds it, as `chat.held` says live. */
+  capped_only?: boolean
   /** Whether messages older than the first one here were left out. */
   has_more?: boolean
 }
@@ -319,7 +323,7 @@ export type ChatEvent =
   | {
       id: string
       kind: 'chat.held'
-      payload: { message: string; message_id?: string; resumable: boolean }
+      payload: { message: string; message_id?: string; resumable: boolean; capped_only?: boolean }
     }
   /** The agent went to sleep. Nothing it is sent is answered until it wakes,
    *  which it does at `until` or when somebody presses Wake now. */

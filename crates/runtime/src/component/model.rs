@@ -100,6 +100,7 @@ impl AgentHost {
                 service_tier: served.service_tier.clone(),
                 partial: served.partial,
                 estimated: served.usage_estimated,
+                reservation: served.reservation,
             });
         }
         // Summed across rounds: a turn's cost is every call it made, not the
@@ -300,6 +301,7 @@ impl AgentHost {
         // is not a withdrawal, and the guest may not look until the round
         // after the one that carried the news.
         self.cancelled |= served.cancelled;
+        self.suspended |= served.suspended;
         // Sticky for the same reason: a later round saying nothing about it is
         // not a withdrawal.
         if self.held.is_none() {
@@ -422,6 +424,7 @@ impl AgentHost {
         // from a round, and a stop asked for during it is still a stop.
         self.arrivals.extend(arrivals);
         self.cancelled |= served.cancelled;
+        self.suspended |= served.suspended;
         if self.held.is_none() {
             self.held = served.held.clone();
         }
@@ -437,6 +440,12 @@ impl AgentHost {
             .trim()
             .to_string();
 
+        if served.suspended {
+            return Err(format!(
+                "the image was not looked at: {}",
+                served.held.as_deref().unwrap_or("this turn is paused")
+            ));
+        }
         if text.is_empty() {
             return Err("the model looked and said nothing".to_string());
         }

@@ -8,6 +8,8 @@ pub use store::{
     resume_parked, turn_for_message,
 };
 
+pub(crate) use store::resume_for_scope_where;
+
 use std::time::Duration;
 
 /// What a job's `state` column may hold.

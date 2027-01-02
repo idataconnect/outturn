@@ -288,6 +288,9 @@ async fn main() {
         std::sync::Arc::new(outturn_api::actions::PostgresActionStore::new(pool.clone())),
         health.shutdown_signal(),
     );
+    // The holds of daily token caps, lifted when the day turns or a cap is
+    // raised.
+    outturn_api::usage::spawn_cap_review(pool.clone(), health.shutdown_signal());
     outturn_api::naming::spawn(
         pool.clone(),
         chat.clone(),

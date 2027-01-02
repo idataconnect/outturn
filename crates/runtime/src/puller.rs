@@ -510,6 +510,7 @@ impl Puller {
                 let _ = tx.send(ExecuteEvent::Failed {
                     message: "no model: the turn names none".into(),
                     held: None,
+                    suspended: false,
                     terminal: false,
                     refusal: None,
                 });
@@ -527,12 +528,14 @@ impl Puller {
                     provider: done.cost.provider,
                     model: done.cost.model,
                     held: done.held,
+                    suspended: done.suspended,
                     awaiting_approval: done.awaiting_approval,
                     signed: done.signed,
                 }),
                 Err(e) if e.out_of_fuel() => tx.send(ExecuteEvent::Failed {
                     message: super::component::OUT_OF_FUEL.into(),
                     held: e.held,
+                    suspended: e.suspended,
                     terminal: true,
                     refusal: None,
                 }),
@@ -548,18 +551,21 @@ impl Puller {
                         .map(|r| r.reason.clone())
                         .unwrap_or_default(),
                     held: e.held,
+                    suspended: e.suspended,
                     terminal: true,
                     refusal: e.refused,
                 }),
                 Err(e) if e.malformed_reply => tx.send(ExecuteEvent::Failed {
                     message: super::component::MALFORMED.into(),
                     held: e.held,
+                    suspended: e.suspended,
                     terminal: true,
                     refusal: None,
                 }),
                 Err(e) => tx.send(ExecuteEvent::Failed {
                     message: e.to_string(),
                     held: e.held,
+                    suspended: e.suspended,
                     terminal: false,
                     refusal: None,
                 }),

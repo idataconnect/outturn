@@ -6,6 +6,8 @@ use super::{
     ToolCall, Usage, WritingSink,
 };
 
+use outturn_core::llm::estimated_tokens;
+
 /// How often a call being written reports how much of it there is.
 const WRITING_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -81,6 +83,8 @@ pub(super) async fn stream_completion(
     let mut served = Served {
         cancelled: false,
         held: None,
+        suspended: false,
+        reservation: outturn_core::protocol::reservation_in(response.headers()),
         endpoint: header("x-outturn-provider"),
         paid_by: header("x-outturn-paid-by"),
         model: None,
@@ -232,6 +236,9 @@ pub(super) async fn stream_completion(
                         tracing::info!(reason = %reason, "a hold cut this turn's stream");
                     }
                     served.held = Some(reason.to_string());
+                }
+                if outturn["suspended"].as_bool() == Some(true) {
+                    served.suspended = true;
                 }
                 continue;
             }
@@ -404,6 +411,10 @@ pub(super) struct Served {
     /// matters afterwards: "you stopped this" and "the workspace was stopped"
     /// are different things to tell whoever reads the transcript.
     pub(super) held: Option<String>,
+    /// Whether that hold lifts by itself, and the turn is kept until it does.
+    pub(super) suspended: bool,
+    /// The tokens the gateway set aside for this call, where a cap applies.
+    pub(super) reservation: Option<uuid::Uuid>,
     pub(super) endpoint: Option<String>,
     pub(super) model: Option<String>,
     pub(super) paid_by: Option<String>,
@@ -416,15 +427,6 @@ pub(super) struct Served {
     /// What the reply carries that only the model that wrote it can read:
     /// its signed thinking blocks, and the signatures on its calls.
     pub(super) signed: Signed,
-}
-
-/// A rough token count from a character count, for a call whose provider
-/// never said. Four characters a token is the usual rule of thumb for
-/// English prose and JSON alike; it is wrong for any particular text and
-/// about right over a month of them, which is what a bill is. Rounded up, so
-/// a single character is not a free one.
-pub(super) fn estimated_tokens(chars: usize) -> u32 {
-    chars.div_ceil(4) as u32
 }
 
 #[cfg(test)]

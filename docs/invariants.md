@@ -58,6 +58,12 @@ history it reaches the model twice, once as history and again as a steer, and
 the model answers the later message in the earlier one's reply. `up_to` in
 `crates/api/src/worker/projection.rs` is what enforces this.
 
+There is one exception. A message an earlier attempt at the same prompt took
+mid-turn, and a model read, is not handed over again. A turn resumed from that
+attempt is shown it where it was taken, in the words the guest gave it then, or
+the attempt would read as having done what nobody asked. The guest is another
+crate compiled to wasm, so a test reads its wording from its source and compares.
+
 **The transcript read returns its own cursor.** History and the event cursor
 come from one statement so they share a snapshot: everything at or below the
 cursor is already in the content, everything above is still to come. Read them

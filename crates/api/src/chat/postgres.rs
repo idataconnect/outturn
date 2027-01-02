@@ -185,9 +185,32 @@ impl PostgresChatStore {
             None => None,
         };
 
+        // And whether a daily token cap is what it waits on.
+        let capped = match workspace_id {
+            Some(workspace_id) => outturn_core::caps::holding(&self.pool, workspace_id, session_id)
+                .await
+                .map_err(internal)?,
+            None => None,
+        };
+
+        let capped_only = match (workspace_id, &capped) {
+            (Some(workspace_id), Some(_)) => outturn_core::caps::only_caps(
+                &outturn_core::inhibitor::postgres::covering_session(
+                    &self.pool,
+                    workspace_id,
+                    session_id,
+                )
+                .await
+                .map_err(|e| ChatError::Internal(e.to_string()))?,
+            ),
+            _ => false,
+        };
+
         Ok(History {
             awaiting,
             asleep,
+            capped,
+            capped_only,
             messages: rows
                 .iter()
                 .map(|row| {

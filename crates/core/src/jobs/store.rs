@@ -844,6 +844,21 @@ pub async fn resume_parked_on<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
+    resume_parked_where(executor, workspace_id, agent_id, session_id, "true").await
+}
+
+/// The statement itself, for the parked turns `also` holds for as well: a
+/// condition on `jobs`, in SQL.
+async fn resume_parked_where<'e, E>(
+    executor: E,
+    workspace_id: Uuid,
+    agent_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    also: &'static str,
+) -> Result<u64, JobError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
     // Null-guarded rather than four statements: the columns are in the payload
     // rather than indexed separately, so none of these is a different plan --
     // unlike the events read, where the partial index made it one.
@@ -856,7 +871,8 @@ where
          where state = {parked} \
            and workspace_id = $1 \
            and ($2::uuid is null or (payload->>'agent_id')::uuid = $2) \
-           and ($3::uuid is null or (payload->>'session_id')::uuid = $3)",
+           and ($3::uuid is null or (payload->>'session_id')::uuid = $3) \
+           and ({also})",
         pending = JobState::Pending.quoted(),
         parked = JobState::Parked.quoted()
     );
@@ -891,20 +907,33 @@ pub async fn resume_for_scope<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
+    resume_for_scope_where(executor, scope, "true").await
+}
+
+/// The mapping itself, for the parked turns `also` holds for as well. See
+/// `resume_parked_where`.
+pub(crate) async fn resume_for_scope_where<'e, E>(
+    executor: E,
+    scope: &crate::inhibitor::Scope,
+    also: &'static str,
+) -> Result<u64, JobError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
     use crate::inhibitor::Scope;
     match scope {
         Scope::Platform => Ok(0),
         Scope::Workspace { workspace_id } => {
-            resume_parked_on(executor, *workspace_id, None, None).await
+            resume_parked_where(executor, *workspace_id, None, None, also).await
         }
         Scope::Agent {
             workspace_id,
             agent_id,
-        } => resume_parked_on(executor, *workspace_id, Some(*agent_id), None).await,
+        } => resume_parked_where(executor, *workspace_id, Some(*agent_id), None, also).await,
         Scope::Session {
             workspace_id,
             session_id,
-        } => resume_parked_on(executor, *workspace_id, None, Some(*session_id)).await,
+        } => resume_parked_where(executor, *workspace_id, None, Some(*session_id), also).await,
     }
 }
 

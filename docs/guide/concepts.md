@@ -41,7 +41,7 @@ pass of the agent loop, queued as a **job** and taken by whichever runtime pod
 has room. A turn may take many rounds of model call and tool call before it
 answers, and the browser sees each round as it streams.
 
-A turn can be stopped mid-way, or held: an **inhibitor** such as a spend cap,
+A turn can be stopped mid-way, or held: an **inhibitor** such as a daily token cap,
 an operator's stop, or an **approval** waiting on a person. A held turn
 **parks** and resumes once the hold is lifted. See
 [Inhibitors](../inhibitors.md) and [Approvals](../approvals.md).

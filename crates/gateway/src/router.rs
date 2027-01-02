@@ -6,6 +6,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use futures::StreamExt;
 
 use outturn_core::auth::{self, SessionClaims, TokenValidator};
+use outturn_core::caps;
 
 use super::breaker;
 use super::egress;
@@ -21,6 +22,10 @@ pub struct GatewayState {
     /// statically configured providers, which is what it did before either
     /// existed.
     pub(crate) health: Option<sqlx::postgres::PgPool>,
+    /// Whether the log has said that, with no database, no cap is checked.
+    caps_unchecked: std::sync::Once,
+    /// How often a call in flight renews its token reservation.
+    renew_every: std::time::Duration,
     providers_by_account: routing::ProviderCache,
     /// Where a vetted outbound request physically leaves from. `Direct` here
     /// and in any open-source deployment; the seam exists because spreading
@@ -68,6 +73,8 @@ impl GatewayState {
             providers,
             auth,
             health: None,
+            caps_unchecked: std::sync::Once::new(),
+            renew_every: caps::RENEW_EVERY,
             providers_by_account: routing::ProviderCache::default(),
             egress_transport: Arc::new(egress::transport::Direct),
             // Read once, at startup: an operator changing which internal hosts
@@ -98,6 +105,13 @@ impl GatewayState {
     /// The internal hosts to treat as open, for a test that needs some.
     pub fn with_internal_hosts(mut self, internal: egress::internal::Internal) -> Self {
         self.internal = internal;
+        self
+    }
+
+    /// How often a call renews its token reservation, for a test that needs to
+    /// see one.
+    pub fn with_renewal_every(mut self, every: std::time::Duration) -> Self {
+        self.renew_every = every;
         self
     }
 
@@ -159,12 +173,12 @@ impl GatewayState {
     ///
     /// The other half of the kill switch. The guest checks at its round
     /// boundary, which is where a turn stops tidily -- but a boundary can be a
-    /// whole completion away, and every token until then is spend past a cap
-    /// that has already tripped. This cuts the stream instead.
+    /// whole completion away, and every token until then is spent on work
+    /// somebody has stopped. This cuts the stream instead.
     ///
     /// Fail-open, like every other thing the gateway cannot look up: a database
     /// it cannot reach stops nothing rather than stopping everything. That is
-    /// the wrong way round for a spend cap and the right way round for an
+    /// the wrong way round for a kill switch and the right way round for an
     /// outage, and the turn-preparation check catches what this misses on the
     /// very next turn.
     async fn held_for(&self, workspace_id: uuid::Uuid, session_id: uuid::Uuid) -> Option<String> {
@@ -197,6 +211,68 @@ impl GatewayState {
             return None;
         }
         Some(decision.why())
+    }
+
+    /// Sets tokens aside for a model call, or says which daily cap refuses it.
+    ///
+    /// `Ok(None)` where no cap applies, and where there is no database to ask or
+    /// it cannot be reached:
+    /// a running turn carries on, as it does for every other hold, and the log
+    /// says at error that spending is not being checked.
+    async fn admit(
+        &self,
+        claims: &SessionClaims,
+        traffic: &str,
+        request: &ChatCompletionRequest,
+    ) -> Result<Option<Reservation>, String> {
+        let Some(pool) = &self.health else {
+            // Once, not per call: a gateway may be run without a database on
+            // purpose, and every call it answers comes through here.
+            self.caps_unchecked.call_once(|| {
+                tracing::error!(
+                    workspace_id = %claims.workspace_id,
+                    session_id = %claims.subject,
+                    "this gateway has no database, so daily token caps are not being checked; \
+                     said once, for the first call"
+                );
+            });
+            return Ok(None);
+        };
+        let estimate = caps::Estimate::of(request);
+        let asked = tokio::time::timeout(
+            CAP_CHECK_TIMEOUT,
+            caps::admit(
+                pool,
+                claims.workspace_id,
+                claims.subject,
+                traffic,
+                estimate,
+                Timestamp::now(),
+            ),
+        )
+        .await;
+        let why = match asked {
+            Ok(Ok(caps::Admission::Uncapped)) => return Ok(None),
+            Ok(Ok(caps::Admission::Reserved(id))) => {
+                return Ok(Some(Reservation::keep(
+                    pool.clone(),
+                    claims.workspace_id,
+                    id,
+                    estimate.input,
+                    self.renew_every,
+                )));
+            }
+            Ok(Ok(caps::Admission::Held(why))) => return Err(why),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the database did not answer in time".to_string(),
+        };
+        tracing::error!(
+            workspace_id = %claims.workspace_id,
+            session_id = %claims.subject,
+            error = %why,
+            "daily token caps are not being checked; the call goes ahead"
+        );
+        Ok(None)
     }
 
     /// Anything the user has said since this turn began.
@@ -557,6 +633,224 @@ impl GatewayState {
     }
 }
 
+/// How long a model call waits to learn whether a cap allows it, before going
+/// ahead unchecked.
+const CAP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tokens set aside for a call in flight, renewed for as long as this is held.
+///
+/// Once the provider has sent something back the call has cost something, and
+/// what it cost is written in the reservation however the call ends: by
+/// `measure`, or after this is dropped where nobody read to the end. A call
+/// dropped before that leaves the estimate, which expires.
+struct Reservation {
+    pool: sqlx::PgPool,
+    workspace: uuid::Uuid,
+    id: uuid::Uuid,
+    /// The request's input, estimated.
+    input: u64,
+    renewing: tokio::task::AbortHandle,
+    /// What has come back and is not yet counted; none before anything has, and
+    /// none once it is.
+    tally: std::sync::Mutex<Option<Tally>>,
+}
+
+impl Reservation {
+    fn keep(
+        pool: sqlx::PgPool,
+        workspace: uuid::Uuid,
+        id: uuid::Uuid,
+        input: u64,
+        every: std::time::Duration,
+    ) -> Self {
+        let renewing = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    if let Err(e) = caps::renew(&pool, id).await {
+                        tracing::warn!(error = %e, "could not renew a call's token reservation");
+                    }
+                }
+            })
+            .abort_handle()
+        };
+        Self {
+            pool,
+            workspace,
+            id,
+            input,
+            renewing,
+            tally: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn tally(&self) -> std::sync::MutexGuard<'_, Option<Tally>> {
+        self.tally.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes a provider's answer, whole.
+    fn answered(&self, response: &outturn_core::llm::ChatCompletionResponse) {
+        *self.tally() = Some(Tally::of(response));
+    }
+
+    /// Notes that a provider has begun to answer with a stream.
+    fn began(&self) {
+        *self.tally() = Some(Tally::default());
+    }
+
+    /// Notes a piece of a stream.
+    fn add(&self, chunk: &outturn_core::llm::StreamChunk) {
+        if let Some(tally) = self.tally().as_mut() {
+            tally.add(chunk);
+        }
+    }
+
+    /// Counts the call for what it cost, now that it has ended. The caller is
+    /// not told that it has until this returns, so its next call is checked
+    /// against this one's real cost.
+    async fn measure(&self) {
+        if let Some(counting) = self.counting() {
+            // On a task of its own, so that a caller going away while this waits
+            // does not stop it.
+            let _ = tokio::spawn(counting).await;
+        }
+    }
+
+    /// The writing of what the call cost, the first time it is asked for.
+    ///
+    /// Where it cannot be written, the estimate goes on counting until it
+    /// expires, and the call is answered as it would have been.
+    fn counting(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let tally = self.tally().take()?;
+        self.renewing.abort();
+        // Where the provider has not said, an estimate. If the runtime makes one
+        // as well, for a call cut short, the API records that and deletes this.
+        let tokens = tally.usage.unwrap_or_else(|| {
+            self.input + u64::from(outturn_core::llm::estimated_tokens(tally.chars))
+        });
+        let (pool, workspace, id) = (self.pool.clone(), self.workspace, self.id);
+        Some(async move {
+            let written =
+                tokio::time::timeout(CAP_CHECK_TIMEOUT, caps::measured(&pool, id, tokens)).await;
+            let why = match written {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "the database did not answer in time".to_string(),
+            };
+            tracing::error!(
+                workspace_id = %workspace,
+                error = %why,
+                tokens,
+                "could not count what a model call cost; its estimate counts until it expires"
+            );
+        })
+    }
+
+    /// Gives the tokens back at once: no provider answered, so the call cost
+    /// nothing.
+    async fn release(self) {
+        if let Err(e) = caps::settle(&self.pool, self.workspace, self.id).await {
+            tracing::warn!(error = %e, "could not release a call's token reservation");
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.renewing.abort();
+        // Begun and not read to its end, so nothing else will count it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Some(counting) = self.counting()
+        {
+            runtime.spawn(counting);
+        }
+    }
+}
+
+/// What a call has cost so far: as its provider said, and, for one that never
+/// says, how much it wrote.
+#[derive(Default)]
+struct Tally {
+    /// The counted tokens of the last usage reported. A provider that reports
+    /// more than once repeats the whole of it each time.
+    usage: Option<u64>,
+    /// Characters of output: words, thinking and the arguments of calls.
+    chars: usize,
+}
+
+impl Tally {
+    fn of(response: &outturn_core::llm::ChatCompletionResponse) -> Self {
+        use outturn_core::llm::{ContentPart, MessageContent};
+        let length = |s: &str| s.chars().count();
+        let chars = response
+            .choices
+            .iter()
+            .map(|choice| {
+                let said = match &choice.message.content {
+                    MessageContent::Text(text) => length(text),
+                    MessageContent::Parts(parts) => parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => length(text),
+                            ContentPart::ImageUrl { .. } => 0,
+                        })
+                        .sum(),
+                };
+                let called: usize = choice
+                    .message
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .map(|call| length(&call.function.arguments))
+                    .sum();
+                said + called
+            })
+            .sum();
+        Self {
+            usage: response.usage.as_ref().map(caps::counted),
+            chars,
+        }
+    }
+
+    fn add(&mut self, chunk: &outturn_core::llm::StreamChunk) {
+        if let Some(usage) = &chunk.usage {
+            self.usage = Some(caps::counted(usage));
+        }
+        for choice in &chunk.choices {
+            let delta = &choice.delta;
+            // Thinking comes under one name or the other, and a provider may send
+            // both. One is read, as the runtime reads it.
+            let thinking = delta
+                .reasoning
+                .as_ref()
+                .or(delta.reasoning_content.as_ref());
+            self.chars += [delta.content.as_ref(), thinking]
+                .into_iter()
+                .flatten()
+                .map(|text| text.chars().count())
+                .sum::<usize>();
+            self.chars += delta
+                .tool_calls
+                .iter()
+                .flatten()
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .map(|arguments| arguments.chars().count())
+                .sum::<usize>();
+        }
+    }
+}
+
+/// Names a call's reservation on its response.
+fn naming_reservation(mut response: Response, reservation: Option<uuid::Uuid>) -> Response {
+    if let Some(value) =
+        reservation.and_then(|id| axum::http::HeaderValue::from_str(&id.to_string()).ok())
+    {
+        response.headers_mut().insert(RESERVATION_HEADER, value);
+    }
+    response
+}
+
 /// The circuit a model's existence at an endpoint is kept under: the endpoint
 /// and the model together, so a retired model takes only its own route out.
 fn model_circuit(provider: &Arc<dyn LlmProvider>, model: &str) -> String {
@@ -789,6 +1083,15 @@ async fn chat_completions(
     let mut last_error = None;
     let traffic = traffic_type(&headers);
 
+    let reservation = match state.admit(&claims, &traffic, &request).await {
+        Ok(reservation) => reservation,
+        Err(why) => {
+            return Ok(
+                (StatusCode::TOO_MANY_REQUESTS, [(FAILURE_HEADER, HELD)], why).into_response(),
+            );
+        }
+    };
+
     let mut passed = Passed::default();
     let (attempts, turned_away) = state
         .attempts(claims.workspace_id, &traffic, turn_began(&headers))
@@ -824,10 +1127,14 @@ async fn chat_completions(
                 passed
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
+                if let Some(reservation) = &reservation {
+                    reservation.answered(&response);
+                    reservation.measure().await;
+                }
                 // The same two the streamed path sets. A caller that does not
                 // stream still has to write a ledger row, and it cannot name
                 // the endpoint it reached or who paid for it from the body.
-                return Ok((
+                let response = (
                     [
                         (
                             axum::http::HeaderName::from_static("x-outturn-provider"),
@@ -840,7 +1147,8 @@ async fn chat_completions(
                     ],
                     Json(response),
                 )
-                    .into_response());
+                    .into_response();
+                return Ok(naming_reservation(response, reservation.map(|r| r.id)));
             }
             Err(e) => {
                 let e = state.with_policy_hint(&provider.endpoint(), e);
@@ -879,6 +1187,9 @@ async fn chat_completions(
         }
     }
 
+    if let Some(reservation) = reservation {
+        reservation.release().await;
+    }
     // The same sentence the streaming route gives, for the same reader.
     let msg = unanswered(&passed, last_error.as_ref(), &traffic);
     Err((StatusCode::BAD_GATEWAY, msg))
@@ -922,6 +1233,26 @@ async fn chat_completions_stream(
     };
 
     let traffic = traffic_type(&headers);
+
+    // Before the messages below are taken: a refused call delivers none, and
+    // they are left for the turn to be handed when it carries on.
+    //
+    // Answered as a stream whose only line says the turn is held, rather than
+    // as a failure: nothing went wrong, and the turn ends at this boundary
+    // with what it has written so far.
+    let reservation = match state.admit(&claims, &traffic, &request).await {
+        Ok(reservation) => reservation,
+        Err(why) => {
+            let line = serde_json::json!({
+                "outturn": { "cancelled": true, "held": why, "suspended": true }
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                format!("{line}\n"),
+            )
+                .into_response();
+        }
+    };
 
     // Taken before the call rather than after, so a long generation does not
     // hold a steering message for its whole duration. Anything arriving during
@@ -1071,6 +1402,9 @@ async fn chat_completions_stream(
                 held_until_said(provider.chat_completion_stream(&request).await?).await
             } => called,
             _ = stopped(&stop_rx) => {
+                if let Some(reservation) = reservation {
+                    reservation.release().await;
+                }
                 let stop = stop_rx.borrow().clone();
                 let line = trailer(pending, stop);
                 let body = futures::stream::iter(line.map(Ok::<_, std::io::Error>));
@@ -1091,14 +1425,38 @@ async fn chat_completions_stream(
                 passed
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
-                let body = chunks.map(|chunk| match chunk {
-                    Ok(chunk) => serde_json::to_string(&chunk)
-                        .map(|mut line| {
-                            line.push('\n');
-                            axum::body::Bytes::from(line)
-                        })
-                        .map_err(|e| std::io::Error::other(e.to_string())),
-                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                let reserved = reservation.as_ref().map(|r| r.id);
+                let reservation = reservation.map(Arc::new);
+                if let Some(reservation) = &reservation {
+                    reservation.began();
+                }
+                let adding = reservation.clone();
+                let body = chunks.then(move |chunk| {
+                    let reservation = adding.clone();
+                    async move {
+                        match chunk {
+                            Ok(chunk) => {
+                                if let Some(reservation) = &reservation {
+                                    reservation.add(&chunk);
+                                }
+                                serde_json::to_string(&chunk)
+                                    .map(|mut line| {
+                                        line.push('\n');
+                                        axum::body::Bytes::from(line)
+                                    })
+                                    .map_err(|e| std::io::Error::other(e.to_string()))
+                            }
+                            // The body ends here, and the tail below is never
+                            // reached. Counted before the caller sees it, since
+                            // the caller may try again.
+                            Err(e) => {
+                                if let Some(reservation) = &reservation {
+                                    reservation.measure().await;
+                                }
+                                Err(std::io::Error::other(e.to_string()))
+                            }
+                        }
+                    }
                 });
 
                 // Ends the moment a stop is seen, whether or not a chunk is
@@ -1111,14 +1469,24 @@ async fn chat_completions_stream(
                 let body = body.take_until(stopped(&stop_rx));
 
                 let rx = stop_rx.clone();
+                // The reservation is held by the tail, so it is renewed until
+                // the last of the reply is sent or nobody is reading it. The
+                // caller reads to the end of the body, so what the call cost is
+                // counted before the caller goes on.
                 let tail = futures::stream::once(async move {
+                    if let Some(reservation) = &reservation {
+                        reservation.measure().await;
+                    }
                     let stop = rx.borrow().clone();
                     trailer(pending, stop).map(Ok)
                 })
                 .filter_map(std::future::ready);
                 let body = body.chain(tail);
 
-                return respond(provider.endpoint(), axum::body::Body::from_stream(body));
+                return naming_reservation(
+                    respond(provider.endpoint(), axum::body::Body::from_stream(body)),
+                    reserved,
+                );
             }
             Err(e) => {
                 let e = state.with_policy_hint(&provider.endpoint(), e);
@@ -1150,6 +1518,10 @@ async fn chat_completions_stream(
                 continue;
             }
         }
+    }
+
+    if let Some(reservation) = reservation {
+        reservation.release().await;
     }
 
     // Says which failure ended it rather than only that one did. "no provider
@@ -1225,7 +1597,9 @@ fn sentence(message: &str) -> String {
     out
 }
 
-use outturn_core::protocol::{FAILURE_HEADER, MALFORMED_REPLY, TRAFFIC_HEADER};
+use outturn_core::protocol::{
+    FAILURE_HEADER, HELD, MALFORMED_REPLY, RESERVATION_HEADER, TRAFFIC_HEADER,
+};
 
 pub fn routes(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -1291,6 +1665,23 @@ mod tests {
             .await;
         assert_eq!(got.len(), 3);
         assert!(got[0].is_ok() && got[1].is_ok() && got[2].is_err());
+    }
+
+    /// Thinking sent under both of its names is counted once, as the runtime
+    /// reads it.
+    #[test]
+    fn thinking_under_two_names_is_counted_once() {
+        let mut tally = Tally::default();
+        tally.add(&chunk(outturn_core::llm::Delta {
+            reasoning: Some("hmm".into()),
+            reasoning_content: Some("hmm".into()),
+            ..Default::default()
+        }));
+        tally.add(&chunk(outturn_core::llm::Delta {
+            reasoning_content: Some("so".into()),
+            ..Default::default()
+        }));
+        assert_eq!(tally.chars, 5);
     }
 
     fn route(base_url: &str) -> routing::Route {

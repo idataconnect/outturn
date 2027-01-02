@@ -441,6 +441,8 @@ impl Worker {
             .unwrap_or("operator")
             .to_string();
 
+        let reservation = outturn_core::protocol::reservation_in(response.headers());
+
         let completion: ChatCompletionResponse = match response.json().await {
             Ok(c) => c,
             Err(e) => {
@@ -549,6 +551,8 @@ impl Worker {
             .await
             .ok()
             .and_then(|s| s.account);
+        // Whole, not streamed: nothing cuts it and nothing estimates.
+        let source = source_of(&provider_usage, false, false);
         if let Err(e) = self
             .usage
             .record(crate::usage::RecordUsage {
@@ -591,10 +595,10 @@ impl Worker {
                 reasoning_tokens: counted
                     .and_then(|u| u.completion_tokens_details.as_ref())
                     .map_or(0, |d| d.reasoning_tokens as i32),
-                // Whole, not streamed: nothing cuts it and nothing estimates.
-                usage_source: source_of(&provider_usage, false, false),
+                usage_source: source,
                 provider_usage,
                 service_tier: None,
+                reservation,
             })
             .await
         {

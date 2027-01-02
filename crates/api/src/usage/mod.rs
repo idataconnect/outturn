@@ -17,6 +17,29 @@ pub use postgres::{LedgerTiming, PostgresUsageStore};
 /// The workspace the platform's own work bills to.
 pub const PLATFORM_WORKSPACE: Uuid = outturn_core::model_settings::PLATFORM_WORKSPACE;
 
+/// How often the holds of daily token caps are looked at again: how long after
+/// midnight, or after a cap is raised, a held conversation may wait.
+const CAP_REVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lifts the holds of daily token caps that no longer apply, and deletes
+/// reservations nobody renewed. Every replica runs it; each hold is lifted
+/// under its workspace's lock, so two at once lift it once.
+pub fn spawn_cap_review(pool: sqlx::PgPool, shutdown: outturn_core::lifecycle::Shutdown) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(CAP_REVIEW_EVERY);
+        loop {
+            tokio::select! {
+                _ = shutdown.wait() => return,
+                _ = ticker.tick() => {
+                    if let Err(e) = outturn_core::caps::review(&pool, Timestamp::now()).await {
+                        tracing::warn!(error = %e, "could not review the holds of daily token caps");
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// One model call, as it will appear on a bill.
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageEntry {
@@ -117,6 +140,12 @@ pub struct RecordUsage {
     pub usage_source: UsageSource,
     pub provider_usage: Option<serde_json::Value>,
     pub service_tier: Option<String>,
+    /// The tokens the gateway set aside for the call, deleted as this row is
+    /// written. Kept where `usage_source` is `Unknown`: the row's zeros count for
+    /// nothing, and the gateway's estimate goes on counting. Left out of the log,
+    /// being no part of the row.
+    #[serde(skip)]
+    pub reservation: Option<Uuid>,
 }
 
 /// A page of the ledger.

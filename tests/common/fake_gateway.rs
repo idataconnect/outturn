@@ -23,6 +23,9 @@ use axum::{Json, Router};
 /// The id the gateway gives the message it reports as sent mid-turn.
 pub const STEER_ID: &str = "01a0d324-7a4b-73e2-ac02-0057d28599a2";
 
+/// The reservation `ToolThenCapped` names on the call it answers.
+pub const CALL_RESERVATION: &str = "01a0d324-7a4b-73e2-ac02-0057d28599a3";
+
 /// What `ToolThenReply` signs its call with.
 pub const CALL_SIGNATURE: &str = "c2lnbmVkIGNhbGw=";
 
@@ -76,6 +79,13 @@ pub enum Behavior {
     /// request. A guest that heeds the stop makes one call; one that runs
     /// the tool anyway is what the host has to refuse.
     ToolThenStopped { name: String, arguments: String },
+    /// Ask for a tool on the first request, naming `CALL_RESERVATION` on the
+    /// response, and refuse every later one as a daily token cap does.
+    ToolThenCapped {
+        name: String,
+        arguments: String,
+        why: String,
+    },
     /// Ask for a tool in a reply that was cut off at the token limit, so the
     /// arguments cannot be trusted.
     TruncatedToolCall { name: String, arguments: String },
@@ -404,6 +414,33 @@ async fn completions_stream(
             ),
         ]),
 
+        Behavior::ToolThenCapped {
+            name,
+            arguments,
+            why,
+        } => {
+            if call_number > 1 {
+                return ndjson(vec![format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "outturn": { "cancelled": true, "held": why, "suspended": true }
+                    })
+                )]);
+            }
+            let mut response = ndjson(vec![
+                format!(
+                    "{}\n",
+                    tool_chunk(Some("call_cap"), Some(&name), &arguments)
+                ),
+                format!("{}\n", chunk_json("", Some("tool_calls"))),
+            ]);
+            response.headers_mut().insert(
+                outturn::protocol::RESERVATION_HEADER,
+                axum::http::HeaderValue::from_static(CALL_RESERVATION),
+            );
+            response
+        }
+
         Behavior::TextThenSteer {
             first,
             steer,
@@ -609,7 +646,7 @@ async fn completions(
         Behavior::LoadThenToolThenReply { reply, .. } => reply,
         Behavior::AlwaysToolCall { content, .. } => content,
         Behavior::TruncatedToolCall { .. } => String::new(),
-        Behavior::ToolThenStopped { .. } => String::new(),
+        Behavior::ToolThenStopped { .. } | Behavior::ToolThenCapped { .. } => String::new(),
         Behavior::ToolThenSteer { reply, .. } => reply,
         Behavior::TextThenSteer { reply, .. } => reply,
         Behavior::TruncateAfter { text, .. } => text,

@@ -361,6 +361,15 @@ pub struct FunctionCallDelta {
     pub arguments: Option<String>,
 }
 
+/// A rough token count from a character count, for a call whose provider
+/// never said. Four characters a token is the usual rule of thumb for
+/// English prose and JSON alike; it is wrong for any particular text and
+/// about right over a month of them, which is what a bill is. Rounded up, so
+/// a single character is not a free one.
+pub fn estimated_tokens(chars: usize) -> u32 {
+    chars.div_ceil(4) as u32
+}
+
 #[cfg(test)]
 mod reasoning_survives_the_gateway {
     use super::StreamChunk;

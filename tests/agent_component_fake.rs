@@ -1489,6 +1489,49 @@ async fn a_stopped_turn_is_refused_its_next_model_call() {
     );
 }
 
+/// A daily token cap that refuses a turn's next call ends the turn where it
+/// is, as a suspension: the reason and that it lifts by itself reach the tier
+/// that parks the turn. The call before it is reported with its reservation, for
+/// that tier to settle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capped_turn_ends_as_suspended() {
+    let gateway = FakeGateway::start(Behavior::ToolThenCapped {
+        name: "get_current_time".into(),
+        arguments: "{}".into(),
+        why: "the cap is reached".into(),
+    })
+    .await;
+    let reservations: Arc<Mutex<Vec<Option<Uuid>>>> = Arc::default();
+    let mut options = options(&gateway, None);
+    options.on_usage = Some({
+        let reservations = Arc::clone(&reservations);
+        Arc::new(move |c: &outturn::runtime::component::CallUsage| {
+            reservations.lock().unwrap().push(c.reservation)
+        })
+    });
+
+    let finished = runner()
+        .run(
+            &component(),
+            user("What time is it?"),
+            String::new(),
+            options,
+        )
+        .await
+        .expect("a hold is not a failure");
+
+    assert_eq!(finished.held.as_deref(), Some("the cap is reached"));
+    assert!(finished.suspended);
+    assert_eq!(gateway.requests().len(), 2);
+    assert_eq!(
+        *reservations.lock().unwrap(),
+        [Some(
+            common::fake_gateway::CALL_RESERVATION.parse().unwrap()
+        )],
+        "the refused call cost nothing and reports nothing"
+    );
+}
+
 // -- Object storage -----------------------------------------------------------
 
 /// An agent reads and writes only within its own workspace's space.

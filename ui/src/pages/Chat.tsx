@@ -27,6 +27,7 @@ import {
   type AgentSession,
 } from '../lib/chat'
 import SessionTitle from '../components/SessionTitle'
+import { heldEnding } from '../lib/heldEnding'
 import { useChatRuntime } from '../lib/useChatRuntime'
 import { useSession } from '../lib/session'
 import { startedByPhrase } from '../lib/triggers'
@@ -652,11 +653,7 @@ export default function Chat({ draft = false }: { draft?: boolean }) {
                         was also passive about something the reader is often the one
                         to do. Said as what happens next, to them. */}
                     {held.message}
-                    {held.resumable
-                      ? held.approval
-                        ? ' \u2014 it will carry on as soon as somebody answers.'
-                        : ' \u2014 it will carry on by itself once this is sorted.'
-                      : ' \u2014 send a message to pick it up again once this is sorted.'}
+                    {heldEnding(held)}
                   </p>
                 )}
                 {/* Answerable here when the hold is an approval. The queue remains
@@ -750,14 +747,14 @@ const SESSIONS_REFRESH_MS = 5_000
 /**
  * Whether a conversation has a turn in flight, beside its name.
  *
- * Working (running or queued) pulses in the brand color; waiting on a person
- * is amber and still, since nothing will happen until somebody answers. Idle
- * draws nothing, which is most of the list.
+ * Working (running or queued) pulses in the brand color; paused is amber and
+ * still, since nothing will happen until whatever holds it lifts: an approval,
+ * a sleep or a daily token cap. Idle draws nothing, which is most of the list.
  */
 function TurnMark({ turn }: { turn: AgentSession['turn'] }) {
   if (!turn) return null
   const held = turn === 'parked'
-  const label = held ? 'Waiting on approval' : turn === 'running' ? 'Working' : 'Queued'
+  const label = held ? 'Paused' : turn === 'running' ? 'Working' : 'Queued'
   return (
     <span
       role="status"

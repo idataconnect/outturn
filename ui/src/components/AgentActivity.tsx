@@ -36,7 +36,7 @@ const ORDER: Record<State, number> = { working: 0, waiting: 1, idle: 2 }
  * ignores the picker.
  *
  * An agent is *working* when any of its conversations has a turn running or
- * queued, *waiting* when its only live turns are parked on an approval, and
+ * queued, *waiting* when its only live turns are paused, and
  * idle otherwise. Disabled agents are left out: they cannot be anything else.
  */
 export default function AgentActivity() {
@@ -127,7 +127,7 @@ export default function AgentActivity() {
               ? 'Nothing in flight.'
               : `${inFlight} ${inFlight === 1 ? 'turn' : 'turns'} in flight`}
             {count.waiting > 0 &&
-              ` · ${count.waiting} waiting on approval`}
+              ` · ${count.waiting} paused`}
           </p>
         </div>
         {/* Says the figures move by themselves, so a reader does not reload
@@ -154,7 +154,7 @@ export default function AgentActivity() {
       </div>
       <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-surface-600 dark:text-surface-400">
         <Legend dot={SEGMENT.working} text={`${count.working} working`} />
-        {count.waiting > 0 && <Legend dot={SEGMENT.waiting} text={`${count.waiting} waiting`} />}
+        {count.waiting > 0 && <Legend dot={SEGMENT.waiting} text={`${count.waiting} paused`} />}
         <Legend dot={SEGMENT.idle} text={`${count.idle} idle`} />
       </ul>
 
@@ -207,7 +207,7 @@ const SEGMENT: Record<State, string> = {
 function Dot({ state }: { state: State }) {
   if (state === 'waiting')
     // Status is never color alone: the hand says "a person is needed".
-    return <Hand size={12} className="shrink-0 text-amber-600 dark:text-amber-400" aria-label="Waiting" />
+    return <Hand size={12} className="shrink-0 text-amber-600 dark:text-amber-400" aria-label="Paused" />
   return (
     <span
       aria-label={state === 'working' ? 'Working' : 'Idle'}
@@ -231,12 +231,12 @@ function label(r: Row): string {
   const parts = []
   if (r.running) parts.push(`${r.running} running`)
   if (r.queued) parts.push(`${r.queued} queued`)
-  if (r.waiting) parts.push(`${r.waiting} waiting`)
+  if (r.waiting) parts.push(`${r.waiting} paused`)
   return parts.length ? parts.join(' · ') : 'Idle'
 }
 
 function summary(c: Record<State, number>): string {
-  return `${c.working} working, ${c.waiting} waiting on approval, ${c.idle} idle`
+  return `${c.working} working, ${c.waiting} paused, ${c.idle} idle`
 }
 
 function rowsOf(agents: Agent[], activity: Activity[]): Row[] {

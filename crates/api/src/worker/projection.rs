@@ -68,6 +68,35 @@ fn note_if_cut_off(message: &crate::chat::Message, projected: &mut Vec<serde_jso
     }));
 }
 
+/// Marks a reply a daily token cap paused, in its metadata.
+pub(super) const PAUSED_MARK: &str = "paused";
+
+fn was_paused(message: &crate::chat::Message) -> bool {
+    message.role == "assistant"
+        && message.metadata.get(PAUSED_MARK).and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// What follows a paused reply that ends on the agent's own words, for the turn
+/// that carries on from it. Any other turn has a prompt of its own after it, and
+/// the paused turn may never have resumed.
+///
+/// The turn that carries on has no new message to answer, and some providers
+/// refuse a conversation ending on the model's own. After a tool's result there
+/// is something to go on from, and nothing is added.
+fn note_if_paused(message: &crate::chat::Message, projected: &mut Vec<serde_json::Value>) {
+    if !was_paused(message) || projected.last().is_none_or(|m| m["role"] != "assistant") {
+        return;
+    }
+    projected.push(serde_json::json!({
+        "role": "user",
+        "parts": [{"type": "text", "text": format!(
+            "{PLATFORM_NOTE}\n\nThis turn was paused after your reply above and has \
+             now resumed. Carry on from where you stopped. If nothing is left to do, \
+             say so in one sentence rather than repeating the reply."
+        )}],
+    }));
+}
+
 /// The projection alone, for callers that do not need to name stored messages.
 /// Keeps what a reply's tool calls were signed with, for the turns after it.
 pub(super) async fn keep_signatures(
@@ -158,6 +187,18 @@ fn project(messages: &[crate::chat::Message]) -> Vec<serde_json::Value> {
 pub(super) fn projected_with_sources(
     messages: &[crate::chat::Message],
 ) -> (Vec<serde_json::Value>, Vec<Uuid>) {
+    projected_for(messages, None, &[])
+}
+
+/// The same for the turn that answers `prompt`, with the messages earlier
+/// attempts at it took mid-turn (`steers_of`). Each is put where it was taken.
+/// `messages` leaves them out, and without them an attempt would read as having
+/// done things nobody asked for.
+pub(super) fn projected_for(
+    messages: &[crate::chat::Message],
+    prompt: Option<Uuid>,
+    steers: &[crate::chat::Message],
+) -> (Vec<serde_json::Value>, Vec<Uuid>) {
     // A stored summary stands in for everything it covers. The last one wins:
     // a later summary's range includes any earlier one, because each is
     // written from the projection the one before it produced.
@@ -225,7 +266,17 @@ pub(super) fn projected_with_sources(
             }
         };
 
-        if calls.is_empty() {
+        let steer = |id: &str| steers.iter().find(|m| m.id.to_string() == id);
+        let took_one = !steers.is_empty()
+            && parts
+                .iter()
+                .any(|p| p["type"] == "steer" && p["id"].as_str().and_then(steer).is_some());
+        // Paused before it said anything, so there is nothing to replay. An
+        // empty reply is also one some providers refuse.
+        if was_paused(message) && calls.is_empty() && !took_one && message.content.is_empty() {
+            continue;
+        }
+        if calls.is_empty() && !took_one {
             // Every summary is labeled on the way out, not only the newest.
             // An older one whose id sorts above the newest mark survives
             // inside the retained tail, and unlabeled it replays as ordinary
@@ -283,6 +334,9 @@ pub(super) fn projected_with_sources(
                 "parts": [{"type": "text", "text": text}],
             }));
             note_if_cut_off(message, &mut projected);
+            if prompt.is_some() && message.replies_to == prompt {
+                note_if_paused(message, &mut projected);
+            }
             sources.extend(std::iter::repeat_n(
                 message.id,
                 projected.len() - entries_before,
@@ -338,7 +392,7 @@ pub(super) fn projected_with_sources(
             serde_json::from_value(serde_json::Value::Array(parts.clone()))
                 .unwrap_or_else(|_| Vec::new());
 
-        for part in &typed {
+        for (at, part) in typed.iter().enumerate() {
             match part {
                 // Never sent. Thinking is the model talking to itself, and a
                 // model handed its own reasoning back as a past utterance reads
@@ -373,10 +427,29 @@ pub(super) fn projected_with_sources(
                     }));
                     awaiting.push(call);
                 }
-                // Drawn by the reader as the point a message arrived, and
-                // meaningless to a model: the message itself is in the history
-                // in its own right.
-                crate::chat::parts::Part::Steer { .. } => continue,
+                // Drawn by the reader as the point a message arrived. To a
+                // model it is that message, in a turn carrying on from this
+                // reply. In any other turn the message is in the history in its
+                // own right.
+                crate::chat::parts::Part::Steer { id } => {
+                    let Some(message) = steer(id) else { continue };
+                    flush(&mut open, &mut awaiting, &mut projected);
+                    // Those taken at once are next to each other: whatever the
+                    // model said between two others is between their parts.
+                    let is_steer = |p: &&crate::chat::parts::Part| {
+                        matches!(p, crate::chat::parts::Part::Steer { .. })
+                    };
+                    let before = typed[..at].iter().rev().take_while(is_steer).count();
+                    let after = typed[at + 1..].iter().take_while(is_steer).count();
+                    projected.push(serde_json::json!({
+                        "role": "user",
+                        "parts": [{"type": "text", "text": mid_turn(
+                            &message.content,
+                            before + 1,
+                            before + 1 + after,
+                        )}],
+                    }));
+                }
                 // Written by a build that knew something this one does not.
                 // Dropped rather than guessed at, and said out loud, because
                 // the only way here is a pod older than the row it is reading.
@@ -388,6 +461,9 @@ pub(super) fn projected_with_sources(
         }
         flush(&mut open, &mut awaiting, &mut projected);
         note_if_cut_off(message, &mut projected);
+        if prompt.is_some() && message.replies_to == prompt {
+            note_if_paused(message, &mut projected);
+        }
         sources.extend(std::iter::repeat_n(
             message.id,
             projected.len() - entries_before,
@@ -402,6 +478,37 @@ pub(super) fn projected_with_sources(
     (projected, sources)
 }
 
+/// A message taken mid-turn, the `n`th of `total` taken at once, in the words
+/// the guest gave it then (`injected` in `agents/default/src/lib.rs`). A test
+/// holds the two together.
+fn mid_turn(content: &str, n: usize, total: usize) -> String {
+    if total == 1 {
+        format!("[mid-turn message from user] {content}")
+    } else {
+        format!(
+            "[mid-turn message {n} of {total} from user; respond to each of the {total} in \
+             order] {content}"
+        )
+    }
+}
+
+/// The messages earlier attempts at `prompt` took mid-turn and kept.
+pub(super) fn steers_of(
+    messages: &[crate::chat::Message],
+    prompt: Uuid,
+) -> Vec<crate::chat::Message> {
+    let attempts: Vec<Uuid> = messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.replies_to == Some(prompt))
+        .map(|m| m.id)
+        .collect();
+    messages
+        .iter()
+        .filter(|m| m.absorbed_by.is_some_and(|by| attempts.contains(&by)))
+        .cloned()
+        .collect()
+}
+
 /// The transcript as it stood when `prompt` was sent: nothing after it.
 ///
 /// A message the user sent after this prompt is already stored by the time
@@ -410,6 +517,10 @@ pub(super) fn projected_with_sources(
 /// model then answers the later message in the earlier one's reply and is
 /// told about it a second time. Later messages reach this turn only as
 /// steers, once, or wait for their own turn.
+///
+/// One an earlier attempt at this prompt took, and a model read, is the
+/// exception. It is left out here and put back by `projected_for`, where it was
+/// taken.
 pub(super) fn up_to(
     messages: Vec<crate::chat::Message>,
     prompt: Uuid,
@@ -1213,6 +1324,66 @@ mod projection_tests {
         assert!(wire.contains("It won't suit them."));
         assert!(wire.contains("sleeps 2"));
         assert_well_formed(&projected);
+    }
+
+    /// Messages a resumed turn is shown again are worded as the guest worded them
+    /// when it took them. The guest is another crate compiled to wasm and shares
+    /// no code with this one, so its wording is read from its source here.
+    #[test]
+    fn a_replayed_message_is_worded_as_the_guest_worded_it() {
+        const GUEST: &str = include_str!("../../../../agents/default/src/lib.rs");
+        let injected = &GUEST[GUEST.find("fn injected(").expect("the guest's wording")..];
+        let mut worded = injected
+            .lines()
+            .filter_map(|line| line.trim().split('"').nth(1))
+            .filter(|text| text.starts_with("[mid-turn message"));
+        let worded = worded.find(|t| t.matches("{}").count() == 1).zip(
+            injected
+                .lines()
+                .filter_map(|line| line.trim().split('"').nth(1))
+                .find(|t| t.starts_with("[mid-turn message") && t.matches("{}").count() == 4),
+        );
+        let (one, several) = worded.expect("a wording for one message and one for several");
+        let fill = |template: &str, values: &[&str]| {
+            values
+                .iter()
+                .fold(template.to_string(), |t, v| t.replacen("{}", v, 1))
+        };
+
+        let prompt = message("user", "book a room", serde_json::json!({}));
+        let steers: Vec<crate::chat::Message> = ["a", "b", "c"]
+            .iter()
+            .map(|words| message("user", words, serde_json::json!({})))
+            .collect();
+        let part = |m: &crate::chat::Message| serde_json::json!({"type": "steer", "id": m.id});
+        let text = |t: &str| serde_json::json!({"type": "text", "text": t});
+        let mut reply = message(
+            "assistant",
+            "First.Second.Third.",
+            serde_json::json!({"parts": [
+                text("First."), part(&steers[0]), text("Second."),
+                part(&steers[1]), part(&steers[2]), text("Third."),
+            ]}),
+        );
+        reply.replies_to = Some(prompt.id);
+
+        let (projected, _) = projected_for(&[prompt.clone(), reply], Some(prompt.id), &steers);
+        let said: Vec<&str> = projected
+            .iter()
+            .map(|m| m["parts"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "book a room",
+                "First.",
+                &fill(one, &["a"]),
+                "Second.",
+                &fill(several, &["1", "2", "2", "b"]),
+                &fill(several, &["2", "2", "2", "c"]),
+                "Third.",
+            ]
+        );
     }
 
     /// An attempt cut off by a crash goes back with a note after it, in the

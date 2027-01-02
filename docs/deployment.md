@@ -350,7 +350,10 @@ carries on as though nothing had been asked.
 - **Stop.** A person pressing stop is not seen, and the turn runs to its end.
 - **Holds and the kill switch.** A hold taken on a workspace or session does
   not cut a stream already running.
-- **Spend caps.** A cap reached mid-turn does not cut the stream either.
+- **Daily token caps.** A turn already running makes its next model calls
+  unchecked, and the gateway logs at error that caps are not being checked.
+  (With the database reachable, a cap that is reached refuses the turn's next
+  model call; it never cuts a stream.) See [usage.md](usage.md#daily-caps).
 - **The provider breaker.** A failing provider is not rested, and every
   replica keeps calling it.
 

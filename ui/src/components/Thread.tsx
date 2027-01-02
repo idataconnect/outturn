@@ -105,7 +105,7 @@ function heldLabel(status: MessageStatus): string | null {
     case 'retrying':
       return 'Starting over: the runtime was lost'
     case 'held':
-      return 'Paused: waiting on a person'
+      return 'Paused'
     default:
       return null
   }

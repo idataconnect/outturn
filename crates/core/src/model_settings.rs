@@ -136,6 +136,24 @@ pub async fn resolve(
     model: Option<Uuid>,
     facts: &ModelFacts,
 ) -> Result<ModelSettings, sqlx::Error> {
+    let (rows, fixed) = chosen(pool, workspace, agent, model, PER_MODEL).await?;
+    Ok(cascade(rows, fixed.as_ref(), facts))
+}
+
+/// The rank `chosen` gives a workspace's own value for every model. Anything
+/// nearer is an agent's, or for one model.
+pub(crate) const WORKSPACE_RANK: i32 = 2;
+
+/// What was chosen for `keys` where `agent` works in `workspace`: each level's
+/// own value with its rank, nearest lowest, and the values the agent's template
+/// fixes, which apply over all of them.
+pub(crate) async fn chosen(
+    pool: &PgPool,
+    workspace: Uuid,
+    agent: Option<Uuid>,
+    model: Option<Uuid>,
+    keys: &[&str],
+) -> Result<(Vec<(String, Value, i32)>, Option<Value>), sqlx::Error> {
     let nil = Uuid::nil();
     let rows: Vec<(String, Value, i32)> = sqlx::query_as(
         "select key, value, \
@@ -152,7 +170,7 @@ pub async fn resolve(
     .bind(PLATFORM_WORKSPACE)
     .bind(workspace)
     .bind(agent.unwrap_or(nil))
-    .bind(PER_MODEL)
+    .bind(keys)
     .bind(nil)
     .bind(model.unwrap_or(nil))
     .fetch_all(pool)
@@ -170,10 +188,10 @@ pub async fn resolve(
         None => None,
     };
 
-    Ok(cascade(rows, fixed.as_ref(), facts))
+    Ok((rows, fixed))
 }
 
-/// The walk itself, over rows ranked as `resolve` ranks them: the platform's
+/// The walk itself, over rows ranked as `chosen` ranks them: the platform's
 /// value for every model is 5, the agent's for this model 0.
 fn cascade(
     rows: Vec<(String, Value, i32)>,
