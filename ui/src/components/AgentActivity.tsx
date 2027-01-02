@@ -154,7 +154,7 @@ export default function AgentActivity() {
       </div>
       <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-surface-600 dark:text-surface-400">
         <Legend dot={SEGMENT.working} text={`${count.working} working`} />
-        {count.waiting > 0 && <Legend dot={SEGMENT.waiting} text={`${count.waiting} waiting`} />}
+        {count.waiting > 0 && <Legend dot={SEGMENT.waiting} text={`${count.waiting} paused`} />}
         <Legend dot={SEGMENT.idle} text={`${count.idle} idle`} />
       </ul>
 
@@ -207,7 +207,7 @@ const SEGMENT: Record<State, string> = {
 function Dot({ state }: { state: State }) {
   if (state === 'waiting')
     // Status is never color alone: the hand says "a person is needed".
-    return <Hand size={12} className="shrink-0 text-amber-600 dark:text-amber-400" aria-label="Waiting" />
+    return <Hand size={12} className="shrink-0 text-amber-600 dark:text-amber-400" aria-label="Paused" />
   return (
     <span
       aria-label={state === 'working' ? 'Working' : 'Idle'}
@@ -231,7 +231,7 @@ function label(r: Row): string {
   const parts = []
   if (r.running) parts.push(`${r.running} running`)
   if (r.queued) parts.push(`${r.queued} queued`)
-  if (r.waiting) parts.push(`${r.waiting} waiting`)
+  if (r.waiting) parts.push(`${r.waiting} paused`)
   return parts.length ? parts.join(' · ') : 'Idle'
 }
 

@@ -26,7 +26,10 @@ describe('the agents at work', () => {
         <AgentActivity />
       </MemoryRouter>,
     )
-    expect(await screen.findByText(/1 paused/)).toBeInTheDocument()
-    expect(container.innerHTML).not.toMatch(/approval/)
+    // The headline and the legend count agents, and the row its turns.
+    expect(await screen.findAllByText(/1 paused/)).toHaveLength(2)
+    expect(screen.getByText(/2 paused/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Paused')).toBeInTheDocument()
+    expect(container.innerHTML).not.toMatch(/approval|waiting/i)
   })
 })
