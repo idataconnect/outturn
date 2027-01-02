@@ -8,7 +8,8 @@
 //! In core because two tiers need it. The gateway asks before every model call
 //! (`admit`), and the API asks before it hands out a turn (`enforce`), deletes
 //! a call's reservation once its ledger row is written (`settle`), and lifts
-//! the holds that no longer apply (`review`).
+//! the holds that no longer apply (`review`). In between, when a call ends, the
+//! gateway puts what it cost in the reservation (`measured`).
 //!
 //! A call is admitted while what is spent and set aside is under the cap, not
 //! only when its own estimate would fit. So each turn can take the total past
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::egress::amount::grouped;
 use crate::inhibitor::{Inhibitor, Scope, Strength};
-use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent, estimated_tokens};
+use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent, Usage, estimated_tokens};
 use crate::model_settings::{PLATFORM_WORKSPACE, WORKSPACE_RANK};
 use crate::time::{SignedDuration, Timestamp};
 
@@ -112,6 +113,15 @@ impl Estimate {
                 .map_or(OUTPUT_ESTIMATE, |most| u64::from(most).min(OUTPUT_ESTIMATE)),
         }
     }
+}
+
+/// What a reported usage counts for: input, output and cache writes.
+pub fn counted(usage: &Usage) -> u64 {
+    let written = usage
+        .prompt_tokens_details
+        .as_ref()
+        .map_or(0, |d| d.cache_creation_tokens);
+    u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens) + u64::from(written)
 }
 
 /// The caps that apply to a piece of work; zero is none.
@@ -481,6 +491,25 @@ pub async fn renew(pool: &PgPool, reservation: Uuid) -> Result<(), sqlx::Error> 
          where id = $1",
     )
     .bind(reservation)
+    .bind(RESERVED_SECS)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Puts what a call turned out to cost in its reservation, in place of the
+/// estimate. The ledger has the same figure only once the runtime has reported
+/// it and the API has written it, and the turn may ask for its next call before
+/// then.
+pub async fn measured(pool: &PgPool, reservation: Uuid, tokens: u64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update token_reservations \
+         set tokens = $2, \
+             expires_at = greatest(expires_at, now() + make_interval(secs => $3)) \
+         where id = $1",
+    )
+    .bind(reservation)
+    .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
     .bind(RESERVED_SECS)
     .execute(pool)
     .await?;

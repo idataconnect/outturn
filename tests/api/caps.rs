@@ -1092,6 +1092,52 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
     finish!(h);
 }
 
+/// A turn goes on to its next call as soon as the last one ends, before
+/// anything is in the ledger. What a call cost is counted from the moment it
+/// ends all the same, so each turn passes the cap by one call and no more.
+/// Nothing here is recorded or settled until every turn has been refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_counts_what_it_cost_before_it_is_in_the_ledger() {
+    const TURNS: u64 = 4;
+    const CAP: u64 = 60_000;
+    // Well above what is set aside for so short a request.
+    const COST: u64 = 9_000;
+
+    for route in [STREAM, BUFFERED] {
+        let h = harness_or_skip!();
+        let s = a_space(&h).await;
+        cap_workspace(&h, &s, CAP).await;
+        let provider = Scripted {
+            buffered: true,
+            ..Scripted::costing(COST as i32)
+        };
+        let app = gateway_over(&h, h.db.pool.clone(), provider);
+        let mut turns = tokio::task::JoinSet::new();
+        for _ in 0..TURNS {
+            let session = a_session(&h, &s, s.agent).await;
+            let token = turn_token(&h, &s, session);
+            let app = app.clone();
+            turns.spawn(async move {
+                for calls in 0.. {
+                    let (_, reservation, body) = call(&app, route, &token).await;
+                    if reservation.is_none() {
+                        assert!(body.contains("is reached"), "{body}");
+                        return calls;
+                    }
+                }
+                unreachable!()
+            });
+        }
+        let used = COST * turns.join_all().await.into_iter().sum::<u64>();
+        assert!(used >= CAP, "{route}: held at {used}, under the cap");
+        assert!(
+            used < CAP + TURNS * COST,
+            "{route}: {used} used of {CAP}: more than one call each past the cap"
+        );
+        finish!(h);
+    }
+}
+
 const BUFFERED: &str = "/v1/chat/completions";
 
 /// The platform's row is the default for workspaces, not a cap on the platform:

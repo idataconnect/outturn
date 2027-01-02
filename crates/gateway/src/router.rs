@@ -644,6 +644,35 @@ impl Reservation {
         }
     }
 
+    /// Counts the call for what it cost, now that it has ended. The caller is
+    /// not told that it has until this returns, so its next call is checked
+    /// against this one's real cost.
+    ///
+    /// Where that cannot be written, the estimate goes on counting and the call
+    /// is answered as it would have been.
+    async fn measure(&self, tally: &Tally) {
+        self.renewing.abort();
+        let Some(tokens) = tally.usage else {
+            return;
+        };
+        let written = tokio::time::timeout(
+            CAP_CHECK_TIMEOUT,
+            caps::measured(&self.pool, self.id, tokens),
+        )
+        .await;
+        let why = match written {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the database did not answer in time".to_string(),
+        };
+        tracing::error!(
+            workspace_id = %self.workspace,
+            error = %why,
+            tokens,
+            "could not count what a model call cost; its estimate counts until it is recorded"
+        );
+    }
+
     /// Gives the tokens back at once: no provider answered, so no ledger row
     /// will be written for this call.
     async fn release(self) {
@@ -656,6 +685,28 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.renewing.abort();
+    }
+}
+
+/// What a call has cost so far, as its provider said.
+#[derive(Default)]
+struct Tally {
+    /// The counted tokens of the last usage reported. A provider that reports
+    /// more than once repeats the whole of it each time.
+    usage: Option<u64>,
+}
+
+impl Tally {
+    fn of(response: &outturn_core::llm::ChatCompletionResponse) -> Self {
+        Self {
+            usage: response.usage.as_ref().map(caps::counted),
+        }
+    }
+
+    fn add(&mut self, chunk: &outturn_core::llm::StreamChunk) {
+        if let Some(usage) = &chunk.usage {
+            self.usage = Some(caps::counted(usage));
+        }
     }
 }
 
@@ -945,6 +996,9 @@ async fn chat_completions(
                 passed
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
+                if let Some(reservation) = &reservation {
+                    reservation.measure(&Tally::of(&response)).await;
+                }
                 // The same two the streamed path sets. A caller that does not
                 // stream still has to write a ledger row, and it cannot name
                 // the endpoint it reached or who paid for it from the body.
@@ -1239,13 +1293,18 @@ async fn chat_completions_stream(
                 passed
                     .record(&state, &headers, claims.subject, &attempt, &model)
                     .await;
-                let body = chunks.map(|chunk| match chunk {
-                    Ok(chunk) => serde_json::to_string(&chunk)
-                        .map(|mut line| {
-                            line.push('\n');
-                            axum::body::Bytes::from(line)
-                        })
-                        .map_err(|e| std::io::Error::other(e.to_string())),
+                let tally = Arc::new(std::sync::Mutex::new(Tally::default()));
+                let adding = Arc::clone(&tally);
+                let body = chunks.map(move |chunk| match chunk {
+                    Ok(chunk) => {
+                        adding.lock().unwrap_or_else(|e| e.into_inner()).add(&chunk);
+                        serde_json::to_string(&chunk)
+                            .map(|mut line| {
+                                line.push('\n');
+                                axum::body::Bytes::from(line)
+                            })
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }
                     Err(e) => Err(std::io::Error::other(e.to_string())),
                 });
 
@@ -1259,17 +1318,22 @@ async fn chat_completions_stream(
                 let body = body.take_until(stopped(&stop_rx));
 
                 let rx = stop_rx.clone();
+                let reserved = reservation.as_ref().map(|r| r.id);
+                // The reservation is held by the tail, so it is renewed until
+                // the last of the reply is sent or nobody is reading it. The
+                // caller reads to the end of the body, so what the call cost is
+                // counted before the caller goes on.
                 let tail = futures::stream::once(async move {
+                    if let Some(reservation) = &reservation {
+                        let tally =
+                            std::mem::take(&mut *tally.lock().unwrap_or_else(|e| e.into_inner()));
+                        reservation.measure(&tally).await;
+                    }
                     let stop = rx.borrow().clone();
                     trailer(pending, stop).map(Ok)
                 })
                 .filter_map(std::future::ready);
-                // The reservation is held by the body, so it is renewed until
-                // the last of the reply is sent or nobody is reading it.
-                let reserved = reservation.as_ref().map(|r| r.id);
-                let body = body.chain(tail).inspect(move |_| {
-                    let _ = &reservation;
-                });
+                let body = body.chain(tail);
 
                 return naming_reservation(
                     respond(provider.endpoint(), axum::body::Body::from_stream(body)),
