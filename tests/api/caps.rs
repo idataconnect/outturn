@@ -1094,6 +1094,33 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
 
 const BUFFERED: &str = "/v1/chat/completions";
 
+/// The platform's row is the default for workspaces, not a cap on the platform:
+/// an operator testing a model is never refused by it.
+#[tokio::test]
+async fn the_default_cap_is_not_the_platforms_own() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    let now = Timestamp::now();
+    for key in ["workspace_daily_tokens", "agent_daily_tokens"] {
+        let uri = format!("/v1/platform/settings/{key}");
+        assert_eq!(
+            put(&h, &uri, &s.root, 1.into()).await,
+            StatusCode::NO_CONTENT
+        );
+    }
+    spend(pool, &s, s.agent, session, [5, 0, 0, 0]).await;
+    held(admit(pool, &s, session, now).await);
+
+    let platform = outturn::api::usage::PLATFORM_WORKSPACE;
+    let asked = caps::admit(pool, platform, Uuid::now_v7(), TRAFFIC, SMALL, now)
+        .await
+        .unwrap();
+    assert_eq!(asked, Admission::Uncapped);
+    finish!(h);
+}
+
 /// The gateway reads the caps by a query of its own. At every level, from the
 /// operator's default to a template's fixed value, it finds what the settings
 /// API says applies.

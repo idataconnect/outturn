@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::egress::amount::grouped;
 use crate::inhibitor::{Inhibitor, Scope, Strength};
 use crate::llm::{ChatCompletionRequest, ContentPart, MessageContent, estimated_tokens};
-use crate::model_settings::WORKSPACE_RANK;
+use crate::model_settings::{PLATFORM_WORKSPACE, WORKSPACE_RANK};
 use crate::time::{SignedDuration, Timestamp};
 
 /// The setting that caps a workspace. Zero, or no row, is no cap.
@@ -148,6 +148,11 @@ impl Spent {
 /// fixed value, else its own row, else the workspace's default for its agents,
 /// else the operator's -- the order every setting is resolved in.
 async fn caps_on(pool: &PgPool, workspace: Uuid, agent: Option<Uuid>) -> Result<Caps, sqlx::Error> {
+    // The platform's rows are the defaults for workspaces. Its own work, such
+    // as an operator testing a model, is not capped by them.
+    if workspace == PLATFORM_WORKSPACE {
+        return Ok(Caps::default());
+    }
     let nil = Uuid::nil();
     let (rows, fixed) =
         crate::model_settings::chosen(pool, workspace, agent, None, &[WORKSPACE_KEY, AGENT_KEY])

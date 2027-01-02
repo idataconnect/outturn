@@ -209,6 +209,9 @@ independently, so work goes ahead only while it is under both. The code is
   estimate would fit. So each turn can take the total past the cap by the one
   call it has in flight and no more, and a cap smaller than a single call still
   allows one.
+- **The platform's own workspace has no cap.** The operator's values are the
+  defaults for workspaces, and testing a model on the Models page is never
+  refused by them.
 
 A cap that is reached takes an inhibitor, not an error
 ([inhibitors.md](inhibitors.md)). It is a suspension: calls already streaming
