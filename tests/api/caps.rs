@@ -93,6 +93,18 @@ async fn cap_workspace(h: &Harness, s: &Space, tokens: u64) {
 
 /// Writes a finished call's ledger row, as the API does when one is reported.
 async fn spend(pool: &PgPool, s: &Space, agent: Uuid, session: Uuid, tokens: [i32; 4]) {
+    spend_thinking(pool, s, agent, session, tokens, 0).await
+}
+
+/// The same for a call `reasoning` of whose completion tokens were thinking.
+async fn spend_thinking(
+    pool: &PgPool,
+    s: &Space,
+    agent: Uuid,
+    session: Uuid,
+    tokens: [i32; 4],
+    reasoning: i32,
+) {
     let [prompt, completion, cache_read, cache_write] = tokens;
     outturn::api::usage::UsageStore::record(
         &outturn::api::usage::PostgresUsageStore::new(pool.clone()),
@@ -115,7 +127,7 @@ async fn spend(pool: &PgPool, s: &Space, agent: Uuid, session: Uuid, tokens: [i3
             completion_tokens: completion,
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
-            reasoning_tokens: 0,
+            reasoning_tokens: reasoning,
             usage_source: outturn::api::usage::UsageSource::Reported,
             provider_usage: None,
             service_tier: None,
@@ -1203,29 +1215,33 @@ async fn a_call_nobody_read_to_the_end_counts_until_midnight() {
 }
 
 /// What the gateway counts of a call's reported usage is what the ledger counts
-/// of the same call: each kind of token in or out of both.
+/// of the same call: each kind of token in or out of both. Thinking is part of
+/// the completion count, so it counts once and is not added again.
 #[tokio::test]
 async fn the_gateway_and_the_ledger_count_the_same_tokens() {
     let h = harness_or_skip!();
     let s = a_space(&h).await;
     let session = a_session(&h, &s, s.agent).await;
     let pool = &h.db.pool;
-    // A digit for each kind, so a sum says which are in it.
+    // A digit for each kind, so a sum says which are in it. Of the 20 completion
+    // tokens 7 are thinking, and a sum that added them again would end in 8.
     let (prompt, completion, read, written) = (1, 20, 300, 4_000);
+    let reasoning = 7;
     let usage: outturn::llm::Usage = serde_json::from_value(serde_json::json!({
         "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": 4_321,
         "prompt_tokens_details": { "cached_tokens": read, "cache_creation_tokens": written },
-        "completion_tokens_details": { "reasoning_tokens": 7 },
+        "completion_tokens_details": { "reasoning_tokens": reasoning },
     }))
     .unwrap();
     assert_eq!(caps::counted(&usage), 4_021);
 
-    spend(
+    spend_thinking(
         pool,
         &s,
         s.agent,
         session,
         [prompt, completion, read, written],
+        reasoning,
     )
     .await;
     cap_workspace(&h, &s, 1).await;

@@ -115,7 +115,8 @@ impl Estimate {
     }
 }
 
-/// What a reported usage counts for: input, output and cache writes.
+/// What a reported usage counts for: input, output and cache writes. Thinking is
+/// in the completion count already.
 pub fn counted(usage: &Usage) -> u64 {
     let written = usage
         .prompt_tokens_details
