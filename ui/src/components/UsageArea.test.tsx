@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
 
 import UsageArea, { type Bucket } from './UsageArea'
 
@@ -53,6 +53,21 @@ describe('UsageArea', () => {
     }
     expect(bands(60)).toHaveLength(2)
     expect(bands(60)).toEqual(bands(0))
+  })
+
+  it('shows the reasoning of the day pointed at, with its figure', () => {
+    // jsdom lays nothing out, so the chart is given the width it has on a page.
+    const box = vi
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 0, 720, 220))
+    const day = { calls: 1, prompt_tokens: 100, completion_tokens: 80, reasoning_tokens: 61 }
+    const { container } = render(<UsageArea buckets={[bucket('2026-09-19T00:00:00Z', day)]} />)
+    expect(screen.queryByText('Reasoning (part of completion)')).not.toBeInTheDocument()
+
+    fireEvent.pointerMove(container.firstElementChild!, { clientX: 300 })
+    const row = screen.getByText('Reasoning (part of completion)').closest('li')
+    expect(row).toHaveTextContent(/61$/)
+    box.mockRestore()
   })
 
   it('says so rather than drawing an empty stack when nothing happened', () => {

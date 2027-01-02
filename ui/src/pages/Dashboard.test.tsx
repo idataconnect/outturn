@@ -139,6 +139,32 @@ describe('Dashboard', () => {
     expect(await hero()).toHaveTextContent('1,000')
   })
 
+  it('lists reasoning in the table, each figure under its own header', async () => {
+    const base = fixture()
+    const figures = {
+      prompt_tokens: 101,
+      completion_tokens: 102,
+      cache_write_tokens: 103,
+      cache_read_tokens: 104,
+      reasoning_tokens: 71,
+    }
+    summary = { ...base, daily: [{ ...base.daily[0], ...figures }] }
+    show(signedIn())
+    await hero()
+    await userEvent.click(screen.getByRole('button', { name: 'Table' }))
+
+    const headers = screen.getAllByRole('columnheader').map((h) => h.textContent)
+    const cells = screen.getAllByRole('cell').map((c) => c.textContent)
+    const under = Object.fromEntries(headers.map((header, i) => [header, cells[i]]))
+    expect(under).toMatchObject({
+      Prompt: '101',
+      Completion: '102',
+      'Cache write': '103',
+      'Cache read': '104',
+      'Reasoning (part of completion)': '71',
+    })
+  })
+
   it('says how much of the total nobody measured', async () => {
     show(signedIn())
     // A quarter of the tokens came from a row the provider never reported, so

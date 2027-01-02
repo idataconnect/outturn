@@ -19,7 +19,7 @@
  *
  * The order is the safety mechanism, so slots are assigned in sequence and
  * never cycled. There are five, and nothing draws more: a ranked panel paints
- * every bar in slot 1, and the stacked chart has four bands plus the cache-read
+ * every bar in slot 1, and the stacked chart has three bands plus the cache-read
  * line. Anything past the last slot takes the neutral below rather than a hue
  * nobody checked.
  *
