@@ -12,8 +12,8 @@ use outturn_core::storage::stored;
 use crate::chat::Usage;
 
 use super::projection::{
-    PAUSED_MARK, answered, keep_signatures, marked, projected_with_steers, repeated,
-    signed_replies, steers_of, up_to, without_gate_mark,
+    PAUSED_MARK, answered, keep_signatures, marked, projected_for, repeated, signed_replies,
+    steers_of, up_to, without_gate_mark,
 };
 use super::{ChatTurnPayload, Prepared, Worker};
 
@@ -1479,7 +1479,7 @@ impl Worker {
         // Sources come from the unmarked projection: `marked` inserts its one
         // entry immediately before the final message, which is past anything a
         // summary cuts at, so the indices a cut uses mean the same in both.
-        let (projected, mut sources) = projected_with_steers(&history, &steers);
+        let (projected, mut sources) = projected_for(&history, Some(payload.message_id), &steers);
         let (projected, sending) = answered(projected, &gates, &granted, &held, Some(&mut sources));
         let held_calls: Vec<outturn_core::egress::held::HeldCall> = waiting
             .iter()

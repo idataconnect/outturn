@@ -76,7 +76,9 @@ fn was_paused(message: &crate::chat::Message) -> bool {
         && message.metadata.get(PAUSED_MARK).and_then(|v| v.as_bool()) == Some(true)
 }
 
-/// What follows a paused reply that ends on the agent's own words.
+/// What follows a paused reply that ends on the agent's own words, for the turn
+/// that carries on from it. Any other turn has a prompt of its own after it, and
+/// the paused turn may never have resumed.
 ///
 /// The turn that carries on has no new message to answer, and some providers
 /// refuse a conversation ending on the model's own. After a tool's result there
@@ -185,15 +187,16 @@ fn project(messages: &[crate::chat::Message]) -> Vec<serde_json::Value> {
 pub(super) fn projected_with_sources(
     messages: &[crate::chat::Message],
 ) -> (Vec<serde_json::Value>, Vec<Uuid>) {
-    projected_with_steers(messages, &[])
+    projected_for(messages, None, &[])
 }
 
-/// The same for a turn carrying on from an earlier attempt, with the messages
-/// that attempt took mid-turn (`steers_of`). Each is put where it was taken.
-/// `messages` leaves them out, and without them the attempt would read as having
+/// The same for the turn that answers `prompt`, with the messages earlier
+/// attempts at it took mid-turn (`steers_of`). Each is put where it was taken.
+/// `messages` leaves them out, and without them an attempt would read as having
 /// done things nobody asked for.
-pub(super) fn projected_with_steers(
+pub(super) fn projected_for(
     messages: &[crate::chat::Message],
+    prompt: Option<Uuid>,
     steers: &[crate::chat::Message],
 ) -> (Vec<serde_json::Value>, Vec<Uuid>) {
     // A stored summary stands in for everything it covers. The last one wins:
@@ -331,7 +334,9 @@ pub(super) fn projected_with_steers(
                 "parts": [{"type": "text", "text": text}],
             }));
             note_if_cut_off(message, &mut projected);
-            note_if_paused(message, &mut projected);
+            if prompt.is_some() && message.replies_to == prompt {
+                note_if_paused(message, &mut projected);
+            }
             sources.extend(std::iter::repeat_n(
                 message.id,
                 projected.len() - entries_before,
@@ -424,17 +429,14 @@ pub(super) fn projected_with_steers(
                 }
                 // Drawn by the reader as the point a message arrived. To a
                 // model it is that message, in a turn carrying on from this
-                // reply, worded as the guest worded it the first time. In any
-                // other turn the message is in the history in its own right.
+                // reply. In any other turn the message is in the history in its
+                // own right.
                 crate::chat::parts::Part::Steer { id } => {
                     let Some(message) = steer(id) else { continue };
                     flush(&mut open, &mut awaiting, &mut projected);
                     projected.push(serde_json::json!({
                         "role": "user",
-                        "parts": [{"type": "text", "text": format!(
-                            "[mid-turn message from user] {}",
-                            message.content
-                        )}],
+                        "parts": [{"type": "text", "text": format!("[mid-turn message from user] {}", message.content)}],
                     }));
                 }
                 // Written by a build that knew something this one does not.
@@ -448,7 +450,9 @@ pub(super) fn projected_with_steers(
         }
         flush(&mut open, &mut awaiting, &mut projected);
         note_if_cut_off(message, &mut projected);
-        note_if_paused(message, &mut projected);
+        if prompt.is_some() && message.replies_to == prompt {
+            note_if_paused(message, &mut projected);
+        }
         sources.extend(std::iter::repeat_n(
             message.id,
             projected.len() - entries_before,

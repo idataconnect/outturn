@@ -1542,6 +1542,71 @@ async fn a_resumed_turn_reads_what_it_acted_on_and_is_offered_the_rest() {
     finish!(h);
 }
 
+/// Pauses a turn in a fresh conversation after one round of words, and returns
+/// the conversation.
+async fn a_paused_session(h: &Harness, s: &Space) -> Uuid {
+    let session = a_session(h, s, s.agent).await;
+    let pool = &h.db.pool;
+    say(h, s, session, "one").await;
+    let turn = take(h, s).await.expect("a turn");
+    cap_workspace(h, s, 100).await;
+    spend(pool, s, s.agent, session, [100, 0, 0, 0]).await;
+    let why = held(admit(pool, s, session, Timestamp::now()).await);
+    report(h, s, &turn, &[done("Half of it.", Some(&why))]).await;
+    assert_eq!(job_state(pool, turn.job).await, "parked");
+    session
+}
+
+/// A paused turn that was cancelled or stopped did not resume. A later message
+/// is a turn of its own, and is not told to carry on with the paused one; after
+/// a stop it is told what the stop cut short.
+#[tokio::test]
+async fn a_later_prompt_is_not_told_the_paused_turn_resumed() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let pool = &h.db.pool;
+    let raise = async || {
+        cap_workspace(&h, &s, 1_000_000).await;
+        caps::review(pool, Timestamp::now()).await.unwrap();
+    };
+    let words = |turn: &Taken| {
+        lines(turn)
+            .into_iter()
+            .map(|(_, said)| said)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let session = a_paused_session(&h, &s).await;
+    let (status, body) = h
+        .post(
+            &format!("/v1/agent-sessions/{session}/cancel"),
+            Some(&s.admin),
+            "",
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    raise().await;
+    say(&h, &s, session, "something else").await;
+    let next = take(&h, &s).await.expect("the next turn");
+    let said = words(&next);
+    assert!(said.contains("Half of it."), "{said}");
+    assert!(!said.contains("resumed"), "after a cancel: {said}");
+    report(&h, &s, &next, &[done("ok", None)]).await;
+
+    let session = a_paused_session(&h, &s).await;
+    let hold = stop(&h, &s).await;
+    assert!(nothing_to_take(&h, &s).await);
+    release(&h, &s, hold).await;
+    raise().await;
+    say(&h, &s, session, "carry on").await;
+    let next = take(&h, &s).await.expect("the next turn");
+    let said = words(&next);
+    assert!(!said.contains("has now resumed"), "after a stop: {said}");
+    assert!(said.contains("the reply above stops partway"), "{said}");
+    finish!(h);
+}
+
 /// A turn refused its first call wrote nothing. It resumes from its prompt,
 /// with no empty reply before it.
 #[tokio::test]
