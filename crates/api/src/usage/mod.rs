@@ -25,6 +25,9 @@ const CAP_REVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// After the row rather than with it, so a call is briefly counted twice and
 /// never not at all. Best effort: what is not deleted expires by itself.
+///
+/// Not for a row whose source is `Unknown`. Its zeros count for nothing, and
+/// the reservation holds the gateway's estimate for the day.
 pub async fn settle(pool: &sqlx::PgPool, workspace_id: Uuid, reservation: Option<Uuid>) {
     let Some(reservation) = reservation else {
         return;

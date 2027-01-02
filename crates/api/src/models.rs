@@ -1217,6 +1217,11 @@ async fn record_test_call(
     let usage = &parsed["usage"];
     let count = |field: &str| usage[field].as_i64().unwrap_or(0) as i32;
     let store = crate::usage::PostgresUsageStore::new(state.pool.clone());
+    let source = if usage.is_object() {
+        crate::usage::UsageSource::Reported
+    } else {
+        crate::usage::UsageSource::Unknown
+    };
     let recorded = crate::usage::UsageStore::record(
         &store,
         crate::usage::RecordUsage {
@@ -1239,17 +1244,15 @@ async fn record_test_call(
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
-            usage_source: if usage.is_object() {
-                crate::usage::UsageSource::Reported
-            } else {
-                crate::usage::UsageSource::Unknown
-            },
+            usage_source: source,
             provider_usage: usage.is_object().then(|| usage.clone()),
             service_tier: None,
         },
     )
     .await;
     match recorded {
+        // Nobody knows what it cost, so the gateway's estimate goes on counting.
+        Ok(()) if source == crate::usage::UsageSource::Unknown => {}
         Ok(()) => crate::usage::settle(&state.pool, PLATFORM_WORKSPACE, reservation).await,
         // Loud, like every other ledger write: the bill is wrong without it.
         Err(e) => tracing::error!(error = %e, "could not record a test call's usage"),

@@ -551,6 +551,8 @@ impl Worker {
             .await
             .ok()
             .and_then(|s| s.account);
+        // Whole, not streamed: nothing cuts it and nothing estimates.
+        let source = source_of(&provider_usage, false, false);
         let recorded = self
             .usage
             .record(crate::usage::RecordUsage {
@@ -593,13 +595,14 @@ impl Worker {
                 reasoning_tokens: counted
                     .and_then(|u| u.completion_tokens_details.as_ref())
                     .map_or(0, |d| d.reasoning_tokens as i32),
-                // Whole, not streamed: nothing cuts it and nothing estimates.
-                usage_source: source_of(&provider_usage, false, false),
+                usage_source: source,
                 provider_usage,
                 service_tier: None,
             })
             .await;
         match recorded {
+            // Nobody knows what it cost, so the gateway's estimate goes on counting.
+            Ok(()) if source == crate::usage::UsageSource::Unknown => {}
             Ok(()) => crate::usage::settle(&self.pool, workspace_id, reservation).await,
             // Loud, like the turn path: a ledger write that fails means the
             // bill is wrong.

@@ -323,6 +323,10 @@ pub async fn run_one(
         .and_then(|u| serde_json::to_value(u).ok());
     let counted = completion.usage.as_ref();
     let usage_store = crate::usage::PostgresUsageStore::new(pool.clone());
+    let source = match &provider_usage {
+        Some(u) if !u.is_null() => crate::usage::UsageSource::Reported,
+        _ => crate::usage::UsageSource::Unknown,
+    };
     let recorded = crate::usage::UsageStore::record(
         &usage_store,
         crate::usage::RecordUsage {
@@ -362,16 +366,15 @@ pub async fn run_one(
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
-            usage_source: match &provider_usage {
-                Some(u) if !u.is_null() => crate::usage::UsageSource::Reported,
-                _ => crate::usage::UsageSource::Unknown,
-            },
+            usage_source: source,
             provider_usage,
             service_tier: None,
         },
     )
     .await;
     match recorded {
+        // Nobody knows what it cost, so the gateway's estimate goes on counting.
+        Ok(()) if source == crate::usage::UsageSource::Unknown => {}
         Ok(()) => crate::usage::settle(pool, job.workspace_id, reservation).await,
         // Loud, like every other ledger write: the bill is wrong without it.
         Err(e) => tracing::error!(

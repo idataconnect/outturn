@@ -1140,6 +1140,178 @@ async fn a_call_counts_what_it_cost_before_it_is_in_the_ledger() {
 
 const BUFFERED: &str = "/v1/chat/completions";
 
+/// A provider that never says what a call cost is counted by an estimate, which
+/// stands until the day is over: nothing else will ever say.
+#[tokio::test]
+async fn a_call_whose_cost_is_never_reported_counts_until_midnight() {
+    for route in [STREAM, BUFFERED] {
+        let h = harness_or_skip!();
+        let s = a_space(&h).await;
+        let session = a_session(&h, &s, s.agent).await;
+        let pool = &h.db.pool;
+        cap_workspace(&h, &s, 1_000_000).await;
+        let silent = Scripted {
+            buffered: true,
+            ..Scripted::default()
+        };
+        let app = gateway_over(&h, pool.clone(), silent);
+        let (status, reservation, _) = call(&app, route, &turn_token(&h, &s, session)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (id, tokens, until_midnight): (Uuid, i64, bool) = sqlx::query_as(
+            "select id, tokens, expires_at = \
+                 (date_trunc('day', now() at time zone 'utc') + interval '1 day') \
+                     at time zone 'utc' \
+             from token_reservations",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("still counted");
+        assert_eq!(Some(id), reservation);
+        // "hi" in and "Hello" out, at four characters to a token.
+        assert_eq!(tokens, 3, "{route}");
+        assert!(
+            until_midnight,
+            "{route}: it stops counting before the day ends"
+        );
+
+        // So a cap on such a provider is reached.
+        cap_workspace(&h, &s, 3).await;
+        let (_, refused, body) = call(&app, route, &turn_token(&h, &s, session)).await;
+        assert_eq!(refused, None, "{body}");
+        finish!(h);
+    }
+}
+
+/// An unnamed conversation long enough to have something to summarize.
+async fn a_long_session(h: &Harness, s: &Space) -> Uuid {
+    let (status, body) = h
+        .post(
+            "/v1/agent-sessions",
+            Some(&s.admin),
+            &serde_json::json!({ "agent_id": s.agent, "title": "" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session = id_in(&body);
+    for _ in 0..=outturn::api::chat::summarize::TAIL_MESSAGES {
+        say(h, s, session, &"Another line of conversation. ".repeat(10)).await;
+        let turn = take(h, s).await.expect("a turn");
+        report(h, s, &turn, &[done("ok", None)]).await;
+    }
+    session
+}
+
+/// Runs the job that names a session, against a gateway at `url`.
+async fn name(h: &Harness, s: &Space, session: Uuid, url: &str) {
+    outturn::api::naming::run_one(
+        &reqwest::Client::new(),
+        url,
+        &h.db.pool,
+        &PostgresChatStore::new(h.db.pool.clone()),
+        &h.minter,
+        &outturn::jobs::Job {
+            id: Uuid::now_v7(),
+            workspace_id: s.acme,
+            kind: outturn::api::naming::NAME.into(),
+            payload: serde_json::json!({ "session_id": session }),
+            attempts: 1,
+            max_attempts: 1,
+            lease_token: None,
+        },
+    )
+    .await
+    .expect("the naming job");
+}
+
+/// Compacts a session, summarizing through a gateway at `url`.
+async fn compact(h: &Harness, s: &Space, session: Uuid, url: String) {
+    let pool = || h.db.pool.clone();
+    outturn::api::worker::Worker {
+        pool: pool(),
+        agents: h.agents.clone(),
+        templates: Arc::new(outturn::api::agent_template::PostgresAgentTemplateStore::new(pool())),
+        skills: h.skills.clone(),
+        chat: Arc::new(PostgresChatStore::new(pool())),
+        usage: Arc::new(outturn::api::usage::PostgresUsageStore::new(pool())),
+        settings: Arc::new(outturn::api::settings::PostgresSettingsStore::new(pool())),
+        inhibitors: Arc::new(PostgresInhibitorStore::new(pool())),
+        actions: Arc::new(outturn::api::actions::PostgresActionStore::new(pool())),
+        minter: Some(h.minter.clone()),
+        gateway_url: Some(url),
+        storage: None,
+    }
+    .compact(s.acme, session)
+    .await
+    .expect("compact");
+}
+
+/// Naming and compacting a session write a row for a call whose cost was not
+/// reported, with zeros that mean nobody knows. Its reservation is what counts,
+/// so it is kept; a call whose cost is known is settled.
+#[tokio::test]
+async fn naming_and_compaction_settle_only_what_was_reported() {
+    for reported in [false, true] {
+        let h = harness_or_skip!();
+        let s = a_space(&h).await;
+        let pool = &h.db.pool;
+        cap_workspace(&h, &s, 1_000_000).await;
+
+        // Sets tokens aside for each call, as the gateway does.
+        let gateway = {
+            let (pool, workspace) = (pool.clone(), s.acme);
+            axum::Router::new().route(
+                BUFFERED,
+                axum::routing::post(move || {
+                    let pool = pool.clone();
+                    async move {
+                        let id = Uuid::now_v7();
+                        sqlx::query(
+                            "insert into token_reservations \
+                                 (id, workspace_id, tokens, expires_at) \
+                             values ($1, $2, 50, now() + interval '1 hour')",
+                        )
+                        .bind(id)
+                        .bind(workspace)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                        let mut answer = serde_json::json!({
+                            "id": "c", "object": "chat.completion", "created": 0,
+                            "model": "test-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "Hellos" },
+                                "finish_reason": "stop",
+                            }],
+                        });
+                        if reported {
+                            answer["usage"] = serde_json::json!({
+                                "prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10,
+                            });
+                        }
+                        (
+                            [(outturn::protocol::RESERVATION_HEADER, id.to_string())],
+                            axum::Json(answer),
+                        )
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, gateway).await });
+
+        let session = a_long_session(&h, &s).await;
+        name(&h, &s, session, &url).await;
+        let left = if reported { 0 } else { 1 };
+        assert_eq!(count(pool, "token_reservations").await, left);
+        compact(&h, &s, session, url).await;
+        assert_eq!(count(pool, "usage_ledger").await, 2);
+        assert_eq!(count(pool, "token_reservations").await, left * 2);
+        finish!(h);
+    }
+}
+
 /// The platform's row is the default for workspaces, not a cap on the platform:
 /// an operator testing a model is never refused by it.
 #[tokio::test]

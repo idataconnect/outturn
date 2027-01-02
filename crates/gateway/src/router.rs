@@ -214,6 +214,7 @@ impl GatewayState {
         let Some(pool) = &self.health else {
             return Ok(None);
         };
+        let estimate = caps::Estimate::of(request);
         let asked = tokio::time::timeout(
             CAP_CHECK_TIMEOUT,
             caps::admit(
@@ -221,7 +222,7 @@ impl GatewayState {
                 claims.workspace_id,
                 claims.subject,
                 traffic,
-                caps::Estimate::of(request),
+                estimate,
                 Timestamp::now(),
             ),
         )
@@ -233,6 +234,7 @@ impl GatewayState {
                     pool.clone(),
                     claims.workspace_id,
                     id,
+                    estimate.input,
                 )));
             }
             Ok(Ok(caps::Admission::Held(why))) => return Err(why),
@@ -619,11 +621,13 @@ struct Reservation {
     pool: sqlx::PgPool,
     workspace: uuid::Uuid,
     id: uuid::Uuid,
+    /// The request's input, estimated.
+    input: u64,
     renewing: tokio::task::AbortHandle,
 }
 
 impl Reservation {
-    fn keep(pool: sqlx::PgPool, workspace: uuid::Uuid, id: uuid::Uuid) -> Self {
+    fn keep(pool: sqlx::PgPool, workspace: uuid::Uuid, id: uuid::Uuid, input: u64) -> Self {
         let renewing = {
             let pool = pool.clone();
             tokio::spawn(async move {
@@ -640,6 +644,7 @@ impl Reservation {
             pool,
             workspace,
             id,
+            input,
             renewing,
         }
     }
@@ -652,12 +657,25 @@ impl Reservation {
     /// is answered as it would have been.
     async fn measure(&self, tally: &Tally) {
         self.renewing.abort();
-        let Some(tokens) = tally.usage else {
-            return;
+        let (tokens, until) = match tally.usage {
+            Some(tokens) => (tokens, None),
+            // Cut short with nothing received: nothing is known, and nothing
+            // will be recorded.
+            None if !tally.finished && tally.chars == 0 => return,
+            // The provider never says what it cost, so an estimate is all there
+            // will be. Where the call finished, no ledger row will say either,
+            // and the estimate counts for the rest of the day. Where it was cut
+            // short the runtime estimates, and the API records and settles it.
+            None => (
+                self.input + u64::from(outturn_core::llm::estimated_tokens(tally.chars)),
+                tally
+                    .finished
+                    .then(|| caps::midnight_after(Timestamp::now())),
+            ),
         };
         let written = tokio::time::timeout(
             CAP_CHECK_TIMEOUT,
-            caps::measured(&self.pool, self.id, tokens),
+            caps::measured(&self.pool, self.id, tokens, until),
         )
         .await;
         let why = match written {
@@ -688,24 +706,73 @@ impl Drop for Reservation {
     }
 }
 
-/// What a call has cost so far, as its provider said.
+/// What a call has cost so far: as its provider said, and, for one that never
+/// says, how much it wrote.
 #[derive(Default)]
 struct Tally {
     /// The counted tokens of the last usage reported. A provider that reports
     /// more than once repeats the whole of it each time.
     usage: Option<u64>,
+    /// Characters of output: words, thinking and the arguments of calls.
+    chars: usize,
+    /// Whether the model said it had finished, rather than being cut short.
+    finished: bool,
 }
 
 impl Tally {
     fn of(response: &outturn_core::llm::ChatCompletionResponse) -> Self {
+        use outturn_core::llm::{ContentPart, MessageContent};
+        let length = |s: &str| s.chars().count();
+        let chars = response
+            .choices
+            .iter()
+            .map(|choice| {
+                let said = match &choice.message.content {
+                    MessageContent::Text(text) => length(text),
+                    MessageContent::Parts(parts) => parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => length(text),
+                            ContentPart::ImageUrl { .. } => 0,
+                        })
+                        .sum(),
+                };
+                let called: usize = choice
+                    .message
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .map(|call| length(&call.function.arguments))
+                    .sum();
+                said + called
+            })
+            .sum();
         Self {
             usage: response.usage.as_ref().map(caps::counted),
+            chars,
+            finished: true,
         }
     }
 
     fn add(&mut self, chunk: &outturn_core::llm::StreamChunk) {
         if let Some(usage) = &chunk.usage {
             self.usage = Some(caps::counted(usage));
+        }
+        for choice in &chunk.choices {
+            let delta = &choice.delta;
+            self.chars += [&delta.content, &delta.reasoning, &delta.reasoning_content]
+                .into_iter()
+                .flatten()
+                .map(|text| text.chars().count())
+                .sum::<usize>();
+            self.chars += delta
+                .tool_calls
+                .iter()
+                .flatten()
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .map(|arguments| arguments.chars().count())
+                .sum::<usize>();
+            self.finished |= choice.finish_reason.is_some();
         }
     }
 }

@@ -40,7 +40,7 @@ struct Harness {
     db: common::TestDb,
     /// Signs with the same key the app validates against, so a test can issue
     /// the platform's own credentials the way the platform does.
-    minter: TokenMinter,
+    minter: Arc<TokenMinter>,
     gateway_validator: TokenValidator,
     /// The key both validate with, for a test standing up a gateway of its own
     /// that has to accept the turn tokens this app mints.
@@ -279,7 +279,7 @@ async fn harness_with(
         agents,
         skills,
         db,
-        minter: test_minter,
+        minter: Arc::new(test_minter),
         gateway_validator,
         public_key,
         roles,

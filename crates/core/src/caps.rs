@@ -206,6 +206,11 @@ fn day(now: Timestamp) -> (Timestamp, Timestamp) {
     (opens, opens + SignedDuration::from_hours(24))
 }
 
+/// The midnight UTC that closes the day `now` is in.
+pub fn midnight_after(now: Timestamp) -> Timestamp {
+    day(now).1
+}
+
 /// Starts a transaction holding the workspace's lock, so two calls starting at
 /// once cannot both be admitted on what the other had not set aside yet.
 async fn locked(
@@ -501,16 +506,26 @@ pub async fn renew(pool: &PgPool, reservation: Uuid) -> Result<(), sqlx::Error> 
 /// estimate. The ledger has the same figure only once the runtime has reported
 /// it and the API has written it, and the turn may ask for its next call before
 /// then.
-pub async fn measured(pool: &PgPool, reservation: Uuid, tokens: u64) -> Result<(), sqlx::Error> {
+///
+/// `until` is how long it counts where nothing will settle it, or `None` for as
+/// long as a renewal gives.
+pub async fn measured(
+    pool: &PgPool,
+    reservation: Uuid,
+    tokens: u64,
+    until: Option<Timestamp>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update token_reservations \
          set tokens = $2, \
-             expires_at = greatest(expires_at, now() + make_interval(secs => $3)) \
+             expires_at = coalesce($4, \
+                 greatest(expires_at, now() + make_interval(secs => $3))) \
          where id = $1",
     )
     .bind(reservation)
     .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
     .bind(RESERVED_SECS)
+    .bind(until)
     .execute(pool)
     .await?;
     Ok(())
