@@ -41,7 +41,8 @@ and every route arrives at it:
   cache and the input written into one, beside the prompt count rather than
   inside it.
 - `completion_tokens` is everything the model produced, thinking included;
-  `reasoning_tokens` is the thinking part of that, reported apart.
+  `reasoning_tokens` is the thinking part of that, reported apart. Adding the
+  two counts thinking twice.
 
 The providers do not agree on this. The OpenAI protocol and Gemini count
 cached tokens *inside* the prompt total and leave the breakdown to explain;
@@ -56,6 +57,32 @@ count the gateway had already subtracted it from, so an Anthropic call with
 1,000 cached was recorded as 0. Two places each knowing a convention is how a
 number ends up meaning different things on different routes; the convention
 lives in one.
+
+Gemini also counts thinking outside its answer count, so its translation adds
+the two to make `completion_tokens`. It did not always: in older Gemini rows
+`completion_tokens` leaves thinking out. Those rows are not rewritten, and
+`provider_usage` identifies them. A row is one of them when
+`provider_usage.gemini.thoughtsTokenCount` is above zero and
+`completion_tokens` equals `provider_usage.gemini.candidatesTokenCount` (zero
+if absent). Add `thoughtsTokenCount` to its `completion_tokens` to correct it.
+Use that field rather than `reasoning_tokens`, which is zero on the rows for
+naming a session and for a test call from the Models page.
+
+Endpoints of the OpenAI protocol differ on whether their completion count
+includes reasoning. The gateway tells them apart by the provider's own total:
+when it equals prompt, completion and reasoning added together, reasoning is
+outside the completion count, and the gateway adds it. Otherwise, or when there
+is no total, `completion_tokens` is what the endpoint reported.
+
+Older rows from such endpoints leave reasoning out, and are not rewritten
+either. `provider_usage` keeps the total beside the counts as the gateway
+settled them, so it identifies these rows too. In a row without a `gemini` or
+`anthropic` key, `completion_tokens` leaves reasoning out when
+`completion_tokens_details.reasoning_tokens` is above zero and `total_tokens`
+equals the sum of `prompt_tokens`, `prompt_tokens_details.cached_tokens` (zero
+if absent), `completion_tokens` and that reasoning count, all read from
+`provider_usage`. Add the reasoning count to the row's `completion_tokens` to
+correct it.
 
 The five normalized columns are what every provider agrees on and every rate
 card needs. They are not a superset and never will be: cache writes priced by
@@ -210,7 +237,10 @@ The response carries the window's totals, a bucket per day, and the window cut
 by workspace, model, agent, account and `usage_source`. Days with no rows are
 filled in with zeros rather than omitted: a chart drawn from a series that skips
 its empty days draws a quiet day as no day at all, which reads as a shorter
-window rather than an idle one. Each dimension is ordered by tokens and capped,
+window rather than an idle one. A slice's `tokens` is prompt, completion, cache
+read and cache write together; reasoning is already in completion. The summary
+adds the columns as stored, so it leaves out the thinking of the older rows
+described above. Each dimension is ordered by tokens and capped,
 with the tail folded into a single "others" entry rather than dropped, so
 nothing is lost between a dimension's slices.
 
@@ -261,6 +291,10 @@ not miss the cache. The "Cache hit rate" tile above, which replaced a count of
 cache reads, is the same figure over the whole window -- the count's share of
 all tokens set context re-read against completions written, and answered
 nothing.
+
+Reasoning is not in the stack or in the headline total either, because the
+completion count already includes it. The tooltip and the table show it
+directly after completion, as "of which reasoning".
 
 The other is that every chart has a table behind it carrying the same figures,
 and that the series colors are checked rather than chosen: they come from the

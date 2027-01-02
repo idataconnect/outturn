@@ -19,7 +19,7 @@
  *
  * The order is the safety mechanism, so slots are assigned in sequence and
  * never cycled. There are five, and nothing draws more: a ranked panel paints
- * every bar in slot 1, and the stacked chart has four bands plus the cache-read
+ * every bar in slot 1, and the stacked chart has three bands plus the cache-read
  * line. Anything past the last slot takes the neutral below rather than a hue
  * nobody checked.
  *
@@ -186,8 +186,19 @@ export const KINDS = [
   { key: 'prompt_tokens', label: 'Prompt' },
   { key: 'completion_tokens', label: 'Completion' },
   { key: 'cache_write_tokens', label: 'Cache write' },
-  { key: 'reasoning_tokens', label: 'Reasoning' },
 ] as const
+
+/**
+ * The thinking part of the completion count.
+ *
+ * `completion_tokens` already includes these, so they are shown as a figure
+ * and are not a band in the stack or a term in any total. The label refers to
+ * the completion count, so it goes directly after that one.
+ */
+export const REASONING = {
+  key: 'reasoning_tokens',
+  label: 'of which reasoning',
+} as const
 
 /** Shown beside the stack rather than in it. See [`KINDS`]. */
 export const CACHE_READ = { key: 'cache_read_tokens', label: 'Cache read' } as const
@@ -210,13 +221,18 @@ export function cacheHitRate(
 }
 
 /**
- * Every token kind, stack and cache read together.
+ * Every token kind that adds up to a total, stack and cache read together.
  *
  * The one list anything covering *all* of them reads -- the page's total, and
- * the table that stands in for this chart. They were written out separately
+ * the table that stands in for this chart, through [`TABLE_KINDS`]. They were written out separately
  * once and the table lost a column: it claimed to carry every figure the chart
  * encodes while silently omitting cache writes, which is the failure docs/invariants.md
  * describes under "a job state is enumerated in more places than the schema".
- * A sixth kind now reaches all three by being added here.
+ * A fifth kind now reaches all three by being added here.
  */
 export const TOKEN_KINDS = [...KINDS, CACHE_READ] as const
+
+/** The table's columns: every kind, with reasoning directly after completion. */
+export const TABLE_KINDS = TOKEN_KINDS.flatMap<
+  (typeof TOKEN_KINDS)[number] | typeof REASONING
+>((kind) => (kind.key === 'completion_tokens' ? [kind, REASONING] : [kind]))

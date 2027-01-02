@@ -125,7 +125,7 @@ impl LlmProvider for OpenAiProvider {
 
         let mut response: ChatCompletionResponse =
             response.json().await.map_err(|e| ProviderError::lost(&e))?;
-        response.usage = response.usage.map(unfold_cache);
+        response.usage = response.usage.map(canonical_usage);
         Ok(response)
     }
 
@@ -244,7 +244,7 @@ impl OpenAiStream {
                 return Vec::new();
             }
         };
-        chunk.usage = chunk.usage.map(unfold_cache);
+        chunk.usage = chunk.usage.map(canonical_usage);
 
         if chunk.choices.iter().any(|c| {
             c.delta.content.as_deref().is_some_and(|t| !t.is_empty())
@@ -366,11 +366,28 @@ fn stream_error(error: &serde_json::Value) -> ProviderError {
 /// meaning from every route and has no subtraction of its own to get wrong.
 /// The provider's own object rides through untouched in `extra`, as it does
 /// for the protocols that are translated.
-fn unfold_cache(mut usage: Usage) -> Usage {
+///
+/// Endpoints also differ on whether `completion_tokens` includes reasoning.
+/// The provider's own total tells them apart: when it equals the prompt, the
+/// completion and the reasoning added together, the reasoning is outside the
+/// completion count, and it is added here. Otherwise the completion count is
+/// left as it came, which includes an endpoint that reports no total.
+fn canonical_usage(mut usage: Usage) -> Usage {
     let cached = usage
         .prompt_tokens_details
         .as_ref()
         .map_or(0, |d| d.cached_tokens);
+    let reasoning = usage
+        .completion_tokens_details
+        .as_ref()
+        .map_or(0, |d| d.reasoning_tokens);
+    // Compared before the cache is taken out, because the provider's total
+    // counts the whole prompt.
+    let apart =
+        u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens) + u64::from(reasoning);
+    if reasoning > 0 && u64::from(usage.total_tokens) == apart {
+        usage.completion_tokens = usage.completion_tokens.saturating_add(reasoning);
+    }
     usage.prompt_tokens = usage.prompt_tokens.saturating_sub(cached);
     usage
 }
@@ -390,7 +407,7 @@ mod tests {
             "prompt_tokens_details": { "cached_tokens": 20, "cache_creation_tokens": 5 },
         }))
         .expect("usage");
-        let usage = unfold_cache(usage);
+        let usage = canonical_usage(usage);
         assert_eq!(usage.prompt_tokens, 80, "full-rate input only");
         let details = usage.prompt_tokens_details.expect("detail");
         assert_eq!(details.cached_tokens, 20);
@@ -406,7 +423,106 @@ mod tests {
             "prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107,
         }))
         .expect("usage");
-        assert_eq!(unfold_cache(usage).prompt_tokens, 100);
+        assert_eq!(canonical_usage(usage).prompt_tokens, 100);
+    }
+
+    /// What the provider hands on for a usage object, from a whole reply and
+    /// from a stream, asked for over HTTP.
+    async fn both_paths(reported: serde_json::Value) -> [Usage; 2] {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(asked): Json<serde_json::Value>| async move {
+                if asked["stream"] == true {
+                    let mut end = chunk(serde_json::json!({}), Some("stop"));
+                    end["usage"] = reported;
+                    return format!("data: {end}\n\ndata: [DONE]\n\n").into_response();
+                }
+                Json(serde_json::json!({
+                    "id": "c", "object": "chat.completion", "created": 1u64, "model": "m",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": reported,
+                }))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let provider = OpenAiProvider::new(format!("http://{addr}"), None);
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("request");
+        let whole = provider.chat_completion(&request).await.expect("a reply");
+        let chunks: Vec<_> = provider
+            .chat_completion_stream(&request)
+            .await
+            .expect("a stream")
+            .collect()
+            .await;
+        let streamed = chunks
+            .into_iter()
+            .filter_map(|c| c.expect("a chunk").usage)
+            .next_back()
+            .expect("the stream reported usage");
+        [whole.usage.expect("the reply reported usage"), streamed]
+    }
+
+    fn reported(
+        completion: u32,
+        cached: u32,
+        reasoning: u32,
+        total: Option<u32>,
+    ) -> serde_json::Value {
+        let mut usage = serde_json::json!({
+            "prompt_tokens": 32,
+            "completion_tokens": completion,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        });
+        if let Some(total) = total {
+            usage["total_tokens"] = serde_json::json!(total);
+        }
+        usage
+    }
+
+    /// The same call, as an endpoint that reports reasoning outside the
+    /// completion count and as one that reports it inside.
+    #[tokio::test]
+    async fn reasoning_is_in_the_completion_count_once() {
+        for (endpoint, completion) in [("outside", 9), ("inside", 103)] {
+            for cached in [0, 20] {
+                for usage in both_paths(reported(completion, cached, 94, Some(135))).await {
+                    let case = format!("{endpoint}, {cached} cached");
+                    assert_eq!(usage.completion_tokens, 103, "{case}");
+                    assert_eq!(usage.prompt_tokens, 32 - cached, "{case}");
+                    assert_eq!(usage.total_tokens, 135, "{case}");
+                    let details = usage.completion_tokens_details.expect("detail");
+                    assert_eq!(details.reasoning_tokens, 94, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Without a total there is nothing to tell the two kinds apart by, so
+    /// the completion count stays as reported. The usage is still read.
+    #[tokio::test]
+    async fn a_completion_count_without_a_total_is_left_as_reported() {
+        for usage in both_paths(reported(103, 20, 94, None)).await {
+            assert_eq!(usage.completion_tokens, 103);
+            assert_eq!(usage.prompt_tokens, 12);
+            assert_eq!(usage.total_tokens, 0);
+        }
     }
 
     fn source() -> serde_json::Value {

@@ -2298,8 +2298,10 @@ fn gemini_thinking_level(req: &ChatCompletionRequest) -> Option<String> {
 /// out here where Anthropic's is added, and getting the direction wrong
 /// produces a plausible number rather than an obviously broken one.
 ///
-/// `thoughtsTokenCount` is billed at output rates but is not part of
-/// `candidatesTokenCount`, so it is carried separately rather than folded in.
+/// `thoughtsTokenCount` is billed at output rates and is not part of
+/// `candidatesTokenCount`. The canonical `completion_tokens` includes thinking,
+/// so the two are added here, and the thinking part is also reported in
+/// `completion_tokens_details`.
 pub fn gemini_usage(usage: &serde_json::Value) -> Option<Usage> {
     let object = usage.as_object()?;
     let read = |name: &str| usage[name].as_u64().unwrap_or(0) as u32;
@@ -2313,7 +2315,7 @@ pub fn gemini_usage(usage: &serde_json::Value) -> Option<Usage> {
         // What was actually evaluated: the prompt less whatever the cache
         // served. Subtracted, because Gemini counts them inside the total.
         prompt_tokens: prompt.saturating_sub(cached),
-        completion_tokens: candidates,
+        completion_tokens: candidates + thoughts,
         total_tokens: read("totalTokenCount").max(prompt + candidates + thoughts),
         prompt_tokens_details: Some(PromptTokensDetails {
             cached_tokens: cached,
@@ -2768,11 +2770,11 @@ mod gemini_tests {
         );
     }
 
-    /// Thinking tokens are billed at output rates but are not part of
-    /// `candidatesTokenCount`, so folding them in would double-count and
-    /// leaving them out entirely would lose them.
+    /// Gemini does not count thinking in `candidatesTokenCount`, and the
+    /// canonical completion count includes it, so the translation adds it. The
+    /// detail says how much of the completion was thinking.
     #[test]
-    fn thinking_tokens_are_carried_separately_from_the_answer() {
+    fn thinking_tokens_are_part_of_the_completion_count() {
         let usage = gemini_usage(&serde_json::json!({
             "promptTokenCount": 100,
             "candidatesTokenCount": 20,
@@ -2781,14 +2783,17 @@ mod gemini_tests {
         }))
         .expect("usage");
 
-        assert_eq!(usage.completion_tokens, 20, "the answer is the answer");
+        assert_eq!(
+            usage.completion_tokens, 320,
+            "20 of answer and 300 of thinking"
+        );
         assert_eq!(
             usage
                 .completion_tokens_details
                 .expect("reasoning detail")
                 .reasoning_tokens,
             300,
-            "thinking is counted, and counted apart"
+            "the thinking part is also reported by itself"
         );
         assert_eq!(usage.total_tokens, 420);
     }
@@ -2911,21 +2916,27 @@ mod gemini_tests {
     #[test]
     fn a_stream_cut_partway_keeps_the_last_total_it_saw() {
         let mut s = GeminiStream::new("gemini-test".into());
-        s.event(&serde_json::json!({
+        let first = s.event(&serde_json::json!({
             "candidates": [{ "content": { "parts": [{ "text": "one " }] }, "index": 0 }],
-            "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 1, "totalTokenCount": 101 },
+            "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 1, "thoughtsTokenCount": 30, "totalTokenCount": 131 },
         }));
-        s.event(&serde_json::json!({
+        let second = s.event(&serde_json::json!({
             "candidates": [{ "content": { "parts": [{ "text": "two" }] }, "index": 0 }],
-            "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 2, "totalTokenCount": 102 },
+            "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 2, "thoughtsTokenCount": 30, "totalTokenCount": 132 },
         }));
         // and then the stream is cut: no finishReason, no final event.
 
-        let usage = s.usage().expect("a cut stream still knows what it saw");
+        // What the tiers above have is the last chunk handed on.
+        let last = [first, second]
+            .into_iter()
+            .flatten()
+            .next_back()
+            .expect("a chunk");
+        let usage = last.usage.expect("the chunk carries what was seen so far");
         assert_eq!(usage.prompt_tokens, 100);
         assert_eq!(
-            usage.completion_tokens, 2,
-            "the running total as of the cut"
+            usage.completion_tokens, 32,
+            "the running total as of the cut, thinking included"
         );
     }
 
@@ -3011,8 +3022,8 @@ mod gemini_tests {
         let usage = gemini_usage(&real).expect("usage");
         assert_eq!(usage.prompt_tokens, 16);
         assert_eq!(
-            usage.completion_tokens, 50,
-            "the answer, without the thinking"
+            usage.completion_tokens, 78,
+            "50 of answer and 28 of thinking"
         );
         assert_eq!(
             usage
@@ -3020,12 +3031,11 @@ mod gemini_tests {
                 .expect("reasoning")
                 .reasoning_tokens,
             28,
-            "thinking is billed at output rates and is counted apart"
+            "the thinking part is also reported by itself"
         );
         assert_eq!(
             usage.total_tokens, 94,
-            "16 + 50 + 28: folding thinking into the answer would have \
-             double-counted, leaving it out would have lost it"
+            "16 + 50 + 28, with the thinking counted once"
         );
         assert_eq!(
             usage.extra["gemini"]["serviceTier"], "standard",

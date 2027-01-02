@@ -211,6 +211,13 @@ async fn each_model_call_is_written_to_the_ledger_and_exported() {
         models.contains(&"qwen") && models.contains(&"claude-sonnet-5"),
         "{body}"
     );
+    // 20 prompt, 5 completion and 3 cached. The 1 reasoning token is one of the
+    // 5 completion tokens, so it is not added again.
+    let claude = by_model
+        .iter()
+        .find(|m| m["key"] == "claude-sonnet-5")
+        .expect("claude's slice");
+    assert_eq!(claude["tokens"], 28, "{body}");
     assert_eq!(
         summary["by_account"][0]["key"], "shipper-northvale",
         "{body}"
