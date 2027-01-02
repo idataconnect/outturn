@@ -791,7 +791,13 @@ impl Tally {
         }
         for choice in &chunk.choices {
             let delta = &choice.delta;
-            self.chars += [&delta.content, &delta.reasoning, &delta.reasoning_content]
+            // Thinking comes under one name or the other, and a provider may send
+            // both. One is read, as the runtime reads it.
+            let thinking = delta
+                .reasoning
+                .as_ref()
+                .or(delta.reasoning_content.as_ref());
+            self.chars += [delta.content.as_ref(), thinking]
                 .into_iter()
                 .flatten()
                 .map(|text| text.chars().count())
@@ -1615,6 +1621,23 @@ mod tests {
             .await;
         assert_eq!(got.len(), 3);
         assert!(got[0].is_ok() && got[1].is_ok() && got[2].is_err());
+    }
+
+    /// Thinking sent under both of its names is counted once, as the runtime
+    /// reads it.
+    #[test]
+    fn thinking_under_two_names_is_counted_once() {
+        let mut tally = Tally::default();
+        tally.add(&chunk(outturn_core::llm::Delta {
+            reasoning: Some("hmm".into()),
+            reasoning_content: Some("hmm".into()),
+            ..Default::default()
+        }));
+        tally.add(&chunk(outturn_core::llm::Delta {
+            reasoning_content: Some("so".into()),
+            ..Default::default()
+        }));
+        assert_eq!(tally.chars, 5);
     }
 
     fn route(base_url: &str) -> routing::Route {

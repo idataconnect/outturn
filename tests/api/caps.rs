@@ -1092,6 +1092,38 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
     finish!(h);
 }
 
+/// What the gateway counts of a call's reported usage is what the ledger counts
+/// of the same call: each kind of token in or out of both.
+#[tokio::test]
+async fn the_gateway_and_the_ledger_count_the_same_tokens() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    // A digit for each kind, so a sum says which are in it.
+    let (prompt, completion, read, written) = (1, 20, 300, 4_000);
+    let usage: outturn::llm::Usage = serde_json::from_value(serde_json::json!({
+        "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": 4_321,
+        "prompt_tokens_details": { "cached_tokens": read, "cache_creation_tokens": written },
+        "completion_tokens_details": { "reasoning_tokens": 7 },
+    }))
+    .unwrap();
+    assert_eq!(caps::counted(&usage), 4_021);
+
+    spend(
+        pool,
+        &s,
+        s.agent,
+        session,
+        [prompt, completion, read, written],
+    )
+    .await;
+    cap_workspace(&h, &s, 1).await;
+    let why = held(admit(pool, &s, session, Timestamp::now()).await);
+    assert!(why.contains("4,021 tokens used today"), "{why}");
+    finish!(h);
+}
+
 /// A turn goes on to its next call as soon as the last one ends, before
 /// anything is in the ledger. What a call cost is counted from the moment it
 /// ends all the same, so each turn passes the cap by one call and no more.
