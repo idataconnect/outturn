@@ -2916,17 +2916,23 @@ mod gemini_tests {
     #[test]
     fn a_stream_cut_partway_keeps_the_last_total_it_saw() {
         let mut s = GeminiStream::new("gemini-test".into());
-        s.event(&serde_json::json!({
+        let first = s.event(&serde_json::json!({
             "candidates": [{ "content": { "parts": [{ "text": "one " }] }, "index": 0 }],
             "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 1, "thoughtsTokenCount": 30, "totalTokenCount": 131 },
         }));
-        s.event(&serde_json::json!({
+        let second = s.event(&serde_json::json!({
             "candidates": [{ "content": { "parts": [{ "text": "two" }] }, "index": 0 }],
             "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 2, "thoughtsTokenCount": 30, "totalTokenCount": 132 },
         }));
         // and then the stream is cut: no finishReason, no final event.
 
-        let usage = s.usage().expect("a cut stream still knows what it saw");
+        // What the tiers above have is the last chunk handed on.
+        let last = [first, second]
+            .into_iter()
+            .flatten()
+            .next_back()
+            .expect("a chunk");
+        let usage = last.usage.expect("the chunk carries what was seen so far");
         assert_eq!(usage.prompt_tokens, 100);
         assert_eq!(
             usage.completion_tokens, 32,
