@@ -158,6 +158,17 @@ fn project(messages: &[crate::chat::Message]) -> Vec<serde_json::Value> {
 pub(super) fn projected_with_sources(
     messages: &[crate::chat::Message],
 ) -> (Vec<serde_json::Value>, Vec<Uuid>) {
+    projected_with_steers(messages, &[])
+}
+
+/// The same for a turn carrying on from an earlier attempt, with the messages
+/// that attempt took mid-turn (`steers_of`). Each is put where it was taken.
+/// `messages` leaves them out, and without them the attempt would read as having
+/// done things nobody asked for.
+pub(super) fn projected_with_steers(
+    messages: &[crate::chat::Message],
+    steers: &[crate::chat::Message],
+) -> (Vec<serde_json::Value>, Vec<Uuid>) {
     // A stored summary stands in for everything it covers. The last one wins:
     // a later summary's range includes any earlier one, because each is
     // written from the projection the one before it produced.
@@ -225,7 +236,12 @@ pub(super) fn projected_with_sources(
             }
         };
 
-        if calls.is_empty() {
+        let steer = |id: &str| steers.iter().find(|m| m.id.to_string() == id);
+        let took_one = !steers.is_empty()
+            && parts
+                .iter()
+                .any(|p| p["type"] == "steer" && p["id"].as_str().and_then(steer).is_some());
+        if calls.is_empty() && !took_one {
             // Every summary is labeled on the way out, not only the newest.
             // An older one whose id sorts above the newest mark survives
             // inside the retained tail, and unlabeled it replays as ordinary
@@ -373,10 +389,21 @@ pub(super) fn projected_with_sources(
                     }));
                     awaiting.push(call);
                 }
-                // Drawn by the reader as the point a message arrived, and
-                // meaningless to a model: the message itself is in the history
-                // in its own right.
-                crate::chat::parts::Part::Steer { .. } => continue,
+                // Drawn by the reader as the point a message arrived. To a
+                // model it is that message, in a turn carrying on from this
+                // reply, worded as the guest worded it the first time. In any
+                // other turn the message is in the history in its own right.
+                crate::chat::parts::Part::Steer { id } => {
+                    let Some(message) = steer(id) else { continue };
+                    flush(&mut open, &mut awaiting, &mut projected);
+                    projected.push(serde_json::json!({
+                        "role": "user",
+                        "parts": [{"type": "text", "text": format!(
+                            "[mid-turn message from user] {}",
+                            message.content
+                        )}],
+                    }));
+                }
                 // Written by a build that knew something this one does not.
                 // Dropped rather than guessed at, and said out loud, because
                 // the only way here is a pod older than the row it is reading.
@@ -400,6 +427,23 @@ pub(super) fn projected_with_sources(
         "every entry came from somewhere"
     );
     (projected, sources)
+}
+
+/// The messages earlier attempts at `prompt` took mid-turn and kept.
+pub(super) fn steers_of(
+    messages: &[crate::chat::Message],
+    prompt: Uuid,
+) -> Vec<crate::chat::Message> {
+    let attempts: Vec<Uuid> = messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.replies_to == Some(prompt))
+        .map(|m| m.id)
+        .collect();
+    messages
+        .iter()
+        .filter(|m| m.absorbed_by.is_some_and(|by| attempts.contains(&by)))
+        .cloned()
+        .collect()
 }
 
 /// The transcript as it stood when `prompt` was sent: nothing after it.

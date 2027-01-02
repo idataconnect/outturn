@@ -1452,6 +1452,90 @@ async fn a_stop_taken_as_a_cap_parks_a_turn_latches() {
     finish!(h);
 }
 
+/// What the runtime is given as a conversation, as role and words.
+fn lines(turn: &Taken) -> Vec<(String, String)> {
+    turn.conversation
+        .iter()
+        .map(|m| {
+            let words = m["parts"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no parts: {m}"))
+                .iter()
+                .map(|p| p["text"].as_str().unwrap_or("<call>"))
+                .collect();
+            (m["role"].as_str().unwrap().to_string(), words)
+        })
+        .collect()
+}
+
+/// A paused turn took two messages. The first was acted on, and is replayed
+/// where it was taken; the second reached no model, and is offered again.
+#[tokio::test]
+async fn a_resumed_turn_reads_what_it_acted_on_and_is_offered_the_rest() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    say(&h, &s, session, "one").await;
+    let turn = take(&h, &s).await.expect("a turn");
+    let take_one = async |reply: Uuid| {
+        let taken = outturn::gateway::routing::take_pending(pool, session, reply)
+            .await
+            .unwrap();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        taken.into_iter().next().unwrap()
+    };
+    say(&h, &s, session, "book the second room").await;
+    let first = take_one(turn.reply).await;
+    say(&h, &s, session, "and breakfast").await;
+    let second = take_one(turn.reply).await;
+
+    cap_workspace(&h, &s, 100).await;
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    let why = held(admit(pool, &s, session, Timestamp::now()).await);
+    let delta =
+        |idx: i64, text: &str| serde_json::json!({"kind": "delta", "idx": idx, "text": text});
+    report(
+        &h,
+        &s,
+        &turn,
+        &[
+            delta(0, "First room booked."),
+            serde_json::json!({"kind": "absorbed", "ids": [first.id]}),
+            delta(1, "\n\n"),
+            delta(2, "Second room booked."),
+            serde_json::json!({"kind": "absorbed", "ids": [second.id]}),
+            done("First room booked.\n\nSecond room booked.", Some(&why)),
+        ],
+    )
+    .await;
+    // The messages' own turns are tried meanwhile, and wait as well.
+    assert!(nothing_to_take(&h, &s).await);
+    cap_workspace(&h, &s, 1_000_000).await;
+    caps::review(pool, Timestamp::now()).await.unwrap();
+
+    let again = take(&h, &s).await.expect("the turn carries on");
+    let read = lines(&again);
+    let at = |words: &str| read.iter().position(|(_, said)| said.contains(words));
+    let (before, asked, after) = (
+        at("First room booked").expect("the first answer"),
+        at("book the second room").unwrap_or_else(|| panic!("not in its place: {read:?}")),
+        at("Second room booked").expect("the second answer"),
+    );
+    assert!(before < asked && asked < after, "{read:?}");
+    assert_eq!(read[asked].0, "user");
+    assert!(
+        at("and breakfast").is_none(),
+        "read before it is offered: {read:?}"
+    );
+    let offered = outturn::gateway::routing::take_pending(pool, session, again.reply)
+        .await
+        .unwrap();
+    let offered: Vec<&str> = offered.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(offered, ["and breakfast"]);
+    finish!(h);
+}
+
 /// The platform's row is the default for workspaces, not a cap on the platform:
 /// an operator testing a model is never refused by it.
 #[tokio::test]
