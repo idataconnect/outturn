@@ -41,7 +41,8 @@ and every route arrives at it:
   cache and the input written into one, beside the prompt count rather than
   inside it.
 - `completion_tokens` is everything the model produced, thinking included;
-  `reasoning_tokens` is the thinking part of that, reported apart.
+  `reasoning_tokens` is the thinking part of that, reported apart. Adding the
+  two counts thinking twice.
 
 The providers do not agree on this. The OpenAI protocol and Gemini count
 cached tokens *inside* the prompt total and leave the breakdown to explain;
@@ -56,6 +57,16 @@ count the gateway had already subtracted it from, so an Anthropic call with
 1,000 cached was recorded as 0. Two places each knowing a convention is how a
 number ends up meaning different things on different routes; the convention
 lives in one.
+
+Gemini also counts thinking outside its answer count, so its translation adds
+the two to make `completion_tokens`. It did not always: in older Gemini rows
+`completion_tokens` leaves thinking out. Those rows are not rewritten, and
+`provider_usage` identifies them. A row is one of them when
+`provider_usage.gemini.thoughtsTokenCount` is above zero and
+`completion_tokens` equals `provider_usage.gemini.candidatesTokenCount` (zero
+if absent). Add `thoughtsTokenCount` to its `completion_tokens` to correct it.
+Use that field rather than `reasoning_tokens`, which is zero on the rows for
+naming a session and for a test call from the Models page.
 
 The five normalized columns are what every provider agrees on and every rate
 card needs. They are not a superset and never will be: cache writes priced by

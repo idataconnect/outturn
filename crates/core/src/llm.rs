@@ -215,6 +215,9 @@ impl Part {
 pub struct Usage {
     /// Input evaluated at full rate. Never includes a cached token.
     pub prompt_tokens: u32,
+    /// Everything the model produced, thinking included. The thinking part is
+    /// repeated in `completion_tokens_details`, so adding the two counts it
+    /// twice.
     pub completion_tokens: u32,
     /// Prompt, completion, cache reads and cache writes together.
     pub total_tokens: u32,
