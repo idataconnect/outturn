@@ -201,10 +201,18 @@ independently, so work goes ahead only while it is under both. The code is
 - **A call in flight is counted by an estimate.** The gateway sets tokens aside
   in `token_reservations` before it asks a provider: four characters to a
   token, less what the conversation's last call had cached, plus up to 2,048
-  for the answer. The API deletes the reservation once the call's ledger row is
+  for the answer. When the call ends the gateway puts what it cost there
+  instead, before the caller sees the end of it, so a turn's next call is checked
+  against it. The API deletes the reservation once the call's ledger row is
   written, so a call is briefly counted twice and never not at all. A row that
-  could not be written leaves its reservation to expire. The gateway renews a reservation while its call runs, and one that is not renewed for two
-  minutes stops counting -- which is how long a lost pod can hold tokens back.
+  could not be written leaves its reservation to expire. The gateway renews a
+  reservation while its call runs, and one that is not renewed for two minutes
+  stops counting, by the database's clock -- which is how long a lost pod can hold tokens back.
+- **A provider that reports no usage** is counted by an estimate too: the input
+  as above, and the output as it was written. No ledger row will say what such a
+  call cost, so its reservation stands until midnight UTC, and the hold describes
+  it as set aside for a call in progress. A call that was cut short is recorded
+  with the runtime's own estimate and settled as any other.
 - **A call is allowed while the total is under the cap**, whether or not its own
   estimate would fit. So each turn can take the total past the cap by the one
   call it has in flight and no more, and a cap smaller than a single call still
@@ -224,8 +232,14 @@ being raised above what has been used or removed.
 Releasing such a hold by hand does not get round the cap: the next call takes it
 again. Raise the cap instead.
 
+The check adds up the workspace's day, one call at a time per workspace, so it
+slows as the day's calls mount: with 120,000 of them it took 31 to 77 ms, about
+28 calls started a second, and under 0.5 ms for a typical workspace. A call that
+waits more than 5 seconds for it goes ahead unchecked, which is logged.
+
 A gateway that cannot reach the database lets the call go ahead, and logs at
-error that daily token caps are not being checked.
+error that daily token caps are not being checked. One run with no database at
+all says so once, for its first call.
 
 Tokens are not prices, and a cap in tokens is a crude proxy for one in money.
 There is no cap per turn beyond `max_tool_rounds`, and no rate limit.

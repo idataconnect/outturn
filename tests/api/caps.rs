@@ -1670,3 +1670,99 @@ async fn the_caps_enforced_are_the_ones_the_settings_say() {
     }
     finish!(h);
 }
+
+/// Over the cap, a session stays unnamed and a conversation unsummarized. Both
+/// are left for later rather than failed, and neither asks a provider.
+#[tokio::test]
+async fn naming_and_summarizing_wait_under_a_cap() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let pool = &h.db.pool;
+    let provider = Scripted {
+        buffered: true,
+        ..Scripted::costing(5)
+    };
+    let app = gateway_over(&h, pool.clone(), provider);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let session = a_long_session(&h, &s).await;
+
+    cap_workspace(&h, &s, 100).await;
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    name(&h, &s, session, &url).await;
+    let title: String = sqlx::query_scalar("select title from agent_sessions where id = $1")
+        .bind(session)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(title, "");
+
+    compact(&h, &s, session, url).await;
+    let told: Value = sqlx::query_scalar(
+        "select payload from events where session_id = $1 and kind = 'chat.compacted'",
+    )
+    .bind(session)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(told["summarized"], false);
+    assert_eq!(count(pool, "usage_ledger").await, 1, "a provider was asked");
+    assert_eq!(count(pool, "token_reservations").await, 0);
+    finish!(h);
+}
+
+/// A call outlasting its reservation keeps it: the gateway renews it for as
+/// long as the reply is being sent.
+#[tokio::test]
+async fn a_call_in_flight_renews_its_reservation() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = h.db.pool.clone();
+    cap_workspace(&h, &s, 1_000_000).await;
+    let end = Arc::new(tokio::sync::Notify::new());
+    let provider = Scripted {
+        open_until: Some(Arc::clone(&end)),
+        ..Scripted::costing(5)
+    };
+    let validator =
+        TokenValidator::new(&h.public_key, outturn::auth::AUDIENCE_GATEWAY).expect("validator");
+    let app = outturn::gateway::routes(Arc::new(
+        outturn::gateway::GatewayState::new(vec![Arc::new(provider)], validator)
+            .with_health(pool.clone())
+            .with_renewal_every(std::time::Duration::from_millis(5)),
+    ));
+    let token = turn_token(&h, &s, session);
+    let calling = tokio::spawn(async move { call(&app, STREAM, &token).await });
+
+    // Lapsed by hand once it is made, and then found renewed. Without a renewal
+    // this never ends, however long it is given.
+    loop {
+        let lapsed = sqlx::query("update token_reservations set expires_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        if lapsed == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    loop {
+        let counting: bool = sqlx::query_scalar(
+            "select exists (select 1 from token_reservations where expires_at > now())",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if counting {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    end.notify_one();
+    let (_, reservation, _) = calling.await.unwrap();
+    assert!(reservation.is_some());
+    finish!(h);
+}

@@ -24,6 +24,8 @@ pub struct GatewayState {
     pub(crate) health: Option<sqlx::postgres::PgPool>,
     /// Whether the log has said that, with no database, no cap is checked.
     caps_unchecked: std::sync::Once,
+    /// How often a call in flight renews its token reservation.
+    renew_every: std::time::Duration,
     providers_by_account: routing::ProviderCache,
     /// Where a vetted outbound request physically leaves from. `Direct` here
     /// and in any open-source deployment; the seam exists because spreading
@@ -72,6 +74,7 @@ impl GatewayState {
             auth,
             health: None,
             caps_unchecked: std::sync::Once::new(),
+            renew_every: caps::RENEW_EVERY,
             providers_by_account: routing::ProviderCache::default(),
             egress_transport: Arc::new(egress::transport::Direct),
             // Read once, at startup: an operator changing which internal hosts
@@ -102,6 +105,13 @@ impl GatewayState {
     /// The internal hosts to treat as open, for a test that needs some.
     pub fn with_internal_hosts(mut self, internal: egress::internal::Internal) -> Self {
         self.internal = internal;
+        self
+    }
+
+    /// How often a call renews its token reservation, for a test that needs to
+    /// see one.
+    pub fn with_renewal_every(mut self, every: std::time::Duration) -> Self {
+        self.renew_every = every;
         self
     }
 
@@ -249,6 +259,7 @@ impl GatewayState {
                     claims.workspace_id,
                     id,
                     estimate.input,
+                    self.renew_every,
                 )));
             }
             Ok(Ok(caps::Admission::Held(why))) => return Err(why),
@@ -641,12 +652,18 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn keep(pool: sqlx::PgPool, workspace: uuid::Uuid, id: uuid::Uuid, input: u64) -> Self {
+    fn keep(
+        pool: sqlx::PgPool,
+        workspace: uuid::Uuid,
+        id: uuid::Uuid,
+        input: u64,
+        every: std::time::Duration,
+    ) -> Self {
         let renewing = {
             let pool = pool.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(caps::RENEW_EVERY).await;
+                    tokio::time::sleep(every).await;
                     if let Err(e) = caps::renew(&pool, id).await {
                         tracing::warn!(error = %e, "could not renew a call's token reservation");
                     }
