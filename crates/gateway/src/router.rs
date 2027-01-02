@@ -629,7 +629,7 @@ impl Reservation {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(caps::RENEW_EVERY).await;
-                    if let Err(e) = caps::renew(&pool, id, Timestamp::now()).await {
+                    if let Err(e) = caps::renew(&pool, id).await {
                         tracing::warn!(error = %e, "could not renew a call's token reservation");
                     }
                 }

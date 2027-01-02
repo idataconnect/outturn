@@ -32,8 +32,12 @@ pub const AGENT_KEY: &str = "agent_daily_tokens";
 /// Who holds a cap's hold, as `inhibitors.held_by` records it.
 pub const HOLDER: &str = "daily-token-cap";
 
-/// How long a reservation counts without being renewed.
-pub const RESERVED_FOR: SignedDuration = SignedDuration::from_secs(120);
+/// How long a reservation counts without being renewed, in seconds.
+///
+/// Counted from and judged by the database's clock, as a job's lease is: the
+/// pod that writes an expiry is not the one that reads it, and their clocks
+/// differ.
+const RESERVED_SECS: f64 = 120.0;
 
 /// How often a call in flight renews its reservation: often enough that one
 /// failed renewal does not let it lapse.
@@ -241,12 +245,11 @@ async fn spent(
            (select coalesce(sum(tokens), 0)::bigint, \
                    coalesce(sum(tokens) filter (where agent_id = $2), 0)::bigint \
               from token_reservations \
-             where workspace_id = $1 and expires_at > $4) held",
+             where workspace_id = $1 and expires_at > now()) held",
     )
     .bind(workspace)
     .bind(agent)
     .bind(day(now).0)
-    .bind(now)
     .fetch_one(&mut **tx)
     .await?;
     let whole = |n: i64| u64::try_from(n).unwrap_or(0);
@@ -451,13 +454,13 @@ pub async fn admit(
     let id = Uuid::now_v7();
     sqlx::query(
         "insert into token_reservations (id, workspace_id, agent_id, tokens, expires_at) \
-         values ($1, $2, $3, $4, $5)",
+         values ($1, $2, $3, $4, now() + make_interval(secs => $5))",
     )
     .bind(id)
     .bind(workspace)
     .bind(agent)
     .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
-    .bind(now + RESERVED_FOR)
+    .bind(RESERVED_SECS)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -485,12 +488,19 @@ pub async fn enforce(
 }
 
 /// Keeps a reservation counting while its call runs.
-pub async fn renew(pool: &PgPool, reservation: Uuid, now: Timestamp) -> Result<(), sqlx::Error> {
-    sqlx::query("update token_reservations set expires_at = $2 where id = $1")
-        .bind(reservation)
-        .bind(now + RESERVED_FOR)
-        .execute(pool)
-        .await?;
+///
+/// Never sooner than it already would expire: a renewal can arrive after the
+/// call has ended and been given longer.
+pub async fn renew(pool: &PgPool, reservation: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update token_reservations \
+         set expires_at = greatest(expires_at, now() + make_interval(secs => $2)) \
+         where id = $1",
+    )
+    .bind(reservation)
+    .bind(RESERVED_SECS)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -513,8 +523,7 @@ pub async fn settle(pool: &PgPool, workspace: Uuid, reservation: Uuid) -> Result
 /// Only the cap's own row in `inhibitors` is deleted. A turn another hold
 /// still covers is given back too, evaluates every hold again and parks again.
 pub async fn review(pool: &PgPool, now: Timestamp) -> Result<usize, sqlx::Error> {
-    sqlx::query("delete from token_reservations where expires_at <= $1")
-        .bind(now)
+    sqlx::query("delete from token_reservations where expires_at <= now()")
         .execute(pool)
         .await?;
     let standing: Vec<(Uuid, Uuid)> =

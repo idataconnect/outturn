@@ -151,7 +151,33 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
 }
 
 /// Answers every call with one word.
-struct Scripted;
+#[derive(Clone, Default)]
+struct Scripted {
+    /// What it reports a call cost; nothing where it reports nothing.
+    usage: Option<Value>,
+    /// Whether it answers a call that does not stream, too.
+    buffered: bool,
+    /// Where set, a stream stays open after its first words until told to end.
+    open_until: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Scripted {
+    /// One that reports this many input tokens for every call.
+    fn costing(tokens: i32) -> Self {
+        Self {
+            usage: Some(serde_json::json!({
+                "prompt_tokens": tokens, "completion_tokens": 0, "total_tokens": tokens,
+            })),
+            ..Self::default()
+        }
+    }
+
+    fn usage(&self) -> Option<outturn::llm::Usage> {
+        self.usage
+            .clone()
+            .map(|u| serde_json::from_value(u).expect("usage"))
+    }
+}
 
 #[async_trait::async_trait]
 impl LlmProvider for Scripted {
@@ -163,7 +189,21 @@ impl LlmProvider for Scripted {
         &self,
         _: &outturn::llm::ChatCompletionRequest,
     ) -> Result<outturn::llm::ChatCompletionResponse, ProviderError> {
-        Err(ProviderError::Unavailable)
+        if !self.buffered {
+            return Err(ProviderError::Unavailable);
+        }
+        let mut response: outturn::llm::ChatCompletionResponse =
+            serde_json::from_value(serde_json::json!({
+                "id": "c", "object": "chat.completion", "created": 0, "model": "scripted",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Hello" },
+                    "finish_reason": "stop",
+                }],
+            }))
+            .expect("response");
+        response.usage = self.usage();
+        Ok(response)
     }
 
     async fn chat_completion_stream(
@@ -187,10 +227,18 @@ impl LlmProvider for Scripted {
                 },
                 finish_reason: Some("stop".into()),
             }],
-            usage: None,
+            usage: self.usage(),
             service_tier: None,
         };
-        Ok(futures::stream::iter([Ok(chunk)]).boxed())
+        let open_until = self.open_until.clone();
+        let end = futures::stream::once(async move {
+            if let Some(told) = open_until {
+                told.notified().await;
+            }
+            None
+        })
+        .filter_map(std::future::ready);
+        Ok(futures::stream::iter([Ok(chunk)]).chain(end).boxed())
     }
 
     fn endpoint(&self) -> String {
@@ -198,12 +246,17 @@ impl LlmProvider for Scripted {
     }
 }
 
-/// The real gateway, over the scripted provider and this database.
+/// The real gateway, over this database and a provider whose calls cost five
+/// tokens.
 fn gateway(h: &Harness, pool: PgPool) -> axum::Router {
+    gateway_over(h, pool, Scripted::costing(5))
+}
+
+fn gateway_over(h: &Harness, pool: PgPool, provider: Scripted) -> axum::Router {
     let validator = TokenValidator::new(&h.public_key, outturn::auth::AUDIENCE_GATEWAY)
         .expect("gateway validator");
     outturn::gateway::routes(Arc::new(
-        outturn::gateway::GatewayState::new(vec![Arc::new(Scripted)], validator).with_health(pool),
+        outturn::gateway::GatewayState::new(vec![Arc::new(provider)], validator).with_health(pool),
     ))
 }
 
@@ -426,6 +479,8 @@ async fn concurrent_turns_overshoot_a_cap_by_at_most_one_call_each() {
 
 /// What is set aside for calls in flight counts, so a second call is refused
 /// while the first may take the total to the cap, and the reason says so.
+///
+/// The reason standing afterwards is about the calls as they turned out.
 #[tokio::test]
 async fn calls_in_flight_count_against_the_cap() {
     let h = harness_or_skip!();
@@ -457,37 +512,80 @@ async fn a_reservation_left_by_a_crash_stops_counting_when_it_expires() {
     let session = a_session(&h, &s, s.agent).await;
     cap_workspace(&h, &s, 20).await;
     let pool = &h.db.pool;
-    // Early in a day, so nothing here crosses midnight.
-    let began = Timestamp::utc_midnight(Timestamp::now().utc_date()).unwrap();
-    let second = SignedDuration::from_secs(1);
+    let now = Timestamp::now();
 
-    let Admission::Reserved(lost) = admit(pool, &s, session, began).await else {
+    let Admission::Reserved(lost) = admit(pool, &s, session, now).await else {
         panic!("nothing was used yet");
     };
-    let lapses = began + caps::RESERVED_FOR;
-    held(admit(pool, &s, session, lapses - second).await);
-    assert_eq!(caps::review(pool, lapses - second).await.unwrap(), 0);
+    let left = async || -> Vec<Uuid> {
+        sqlx::query_scalar("select id from token_reservations")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    // Moves its expiry, in place of waiting for it.
+    let expires_in = async |seconds: f64| {
+        sqlx::query("update token_reservations set expires_at = now() + make_interval(secs => $1)")
+            .bind(seconds)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    held(admit(pool, &s, session, now).await);
+    assert_eq!(caps::review(pool, now).await.unwrap(), 0);
+    assert_eq!(left().await, [lost]);
 
-    // A call still running renews, and goes on counting.
-    caps::renew(pool, lost, lapses - second).await.unwrap();
-    held(admit(pool, &s, session, lapses + second).await);
+    // A call still running renews before it lapses, and goes on counting.
+    expires_in(-1.0).await;
+    caps::renew(pool, lost).await.unwrap();
+    held(admit(pool, &s, session, now).await);
 
-    let lapses = lapses - second + caps::RESERVED_FOR;
+    expires_in(-1.0).await;
     assert!(matches!(
-        admit(pool, &s, session, lapses).await,
+        admit(pool, &s, session, now).await,
         Admission::Reserved(_)
     ));
     assert_eq!(
-        caps::review(pool, lapses).await.unwrap(),
+        caps::review(pool, now).await.unwrap(),
         0,
         "held again by the new call"
     );
-    let left: Vec<Uuid> = sqlx::query_scalar("select id from token_reservations")
-        .fetch_all(pool)
-        .await
-        .unwrap();
+    let left = left().await;
     assert!(left.len() == 1 && left[0] != lost, "{left:?}");
     finish!(h);
+}
+
+/// Whether a reservation has expired is the database's to say. A pod whose
+/// clock is wrong by far longer than one lasts neither ends nor extends it.
+#[tokio::test]
+async fn a_pods_clock_does_not_decide_when_a_reservation_expires() {
+    for hours in [-3, 3] {
+        let h = harness_or_skip!();
+        let s = a_space(&h).await;
+        let session = a_session(&h, &s, s.agent).await;
+        cap_workspace(&h, &s, 20).await;
+        let pool = &h.db.pool;
+        let now = Timestamp::now();
+        let wrong = now + SignedDuration::from_hours(hours);
+
+        let Admission::Reserved(id) = admit(pool, &s, session, wrong).await else {
+            panic!("nothing was used yet");
+        };
+        let sound: bool = sqlx::query_scalar(
+            "select expires_at between now() and now() + interval '10 minutes' \
+             from token_reservations where id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(sound, "{hours}: written by the pod's clock");
+        held(admit(pool, &s, session, now).await);
+        held(admit(pool, &s, session, wrong).await);
+        caps::review(pool, wrong).await.unwrap();
+        assert_eq!(count(pool, "token_reservations").await, 1, "{hours}");
+        finish!(h);
+    }
 }
 
 /// Lifting a cap's hold deletes that hold and no other. The turn it parked is
@@ -586,6 +684,8 @@ async fn a_caps_hold_lifts_at_midnight_utc() {
 
 /// A turn that has been handed to a runtime.
 struct Taken {
+    /// What the runtime is given as the conversation.
+    conversation: Vec<Value>,
     job: Uuid,
     lease: String,
     reply: Uuid,
@@ -611,11 +711,40 @@ async fn take(h: &Harness, s: &Space) -> Option<Taken> {
     let a: Value = serde_json::from_str(&body).unwrap();
     let text = |key: &str| a[key].as_str().unwrap_or_else(|| panic!("{key}: {a}"));
     (!a.is_null()).then(|| Taken {
+        conversation: a["conversation"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no conversation: {a}"))
+            .clone(),
         job: text("job_id").parse().unwrap(),
         lease: text("lease_token").into(),
         reply: text("reply_id").parse().unwrap(),
         token: text("gateway_token").into(),
     })
+}
+
+/// Whether a runtime asking for work is given none: every turn waiting is
+/// refused or parked instead. Ends when none is left to try, rather than when
+/// the request gives up asking.
+async fn nothing_to_take(h: &Harness, s: &Space) -> bool {
+    let tried = async {
+        loop {
+            let left: bool = sqlx::query_scalar(
+                "select exists (select 1 from jobs where kind = 'chat.turn' \
+                                and state in ('pending', 'running'))",
+            )
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+            if !left {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        taken = take(h, s) => taken.is_none(),
+        _ = tried => true,
+    }
 }
 
 async fn report(h: &Harness, s: &Space, turn: &Taken, events: &[Value]) {
@@ -740,7 +869,7 @@ async fn a_turn_that_meets_a_cap_is_held_and_carries_on() {
     assert!(body.contains("a daily token cap"), "{body}");
 
     // The second message's own turn is refused before it starts, and parked.
-    assert!(take(&h, &s).await.is_none());
+    assert!(nothing_to_take(&h, &s).await);
 
     cap_workspace(&h, &s, 1_000_000).await;
     assert_eq!(caps::review(pool, Timestamp::now()).await.unwrap(), 1);
@@ -781,7 +910,7 @@ async fn a_cap_under_another_hold_is_not_the_only_one() {
         .await
         .expect("hold");
     say(&h, &s, session, "one").await;
-    assert!(take(&h, &s).await.is_none());
+    assert!(nothing_to_take(&h, &s).await);
 
     let told: Value = sqlx::query_scalar(
         "select payload from events where session_id = $1 and kind = 'chat.held'",
@@ -939,11 +1068,16 @@ async fn a_row_that_is_never_written_leaves_its_reservation_to_expire() {
             .expect("the reservation is left");
     assert_eq!(id, reservation);
 
-    caps::review(pool, expires_at - SignedDuration::from_secs(1))
+    assert!(expires_at > Timestamp::now());
+    caps::review(pool, Timestamp::now()).await.unwrap();
+    assert_eq!(count(pool, "token_reservations").await, 1);
+    sqlx::query("update token_reservations set expires_at = now()")
+        .execute(pool)
         .await
         .unwrap();
-    assert_eq!(count(pool, "token_reservations").await, 1);
-    caps::review(pool, expires_at).await.unwrap();
+    caps::review(pool, Timestamp::now()).await.unwrap();
     assert_eq!(count(pool, "token_reservations").await, 0);
     finish!(h);
 }
+
+const BUFFERED: &str = "/v1/chat/completions";
