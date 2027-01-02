@@ -36,7 +36,7 @@ const ORDER: Record<State, number> = { working: 0, waiting: 1, idle: 2 }
  * ignores the picker.
  *
  * An agent is *working* when any of its conversations has a turn running or
- * queued, *waiting* when its only live turns are parked on an approval, and
+ * queued, *waiting* when its only live turns are paused, and
  * idle otherwise. Disabled agents are left out: they cannot be anything else.
  */
 export default function AgentActivity() {
@@ -127,7 +127,7 @@ export default function AgentActivity() {
               ? 'Nothing in flight.'
               : `${inFlight} ${inFlight === 1 ? 'turn' : 'turns'} in flight`}
             {count.waiting > 0 &&
-              ` · ${count.waiting} waiting on approval`}
+              ` · ${count.waiting} paused`}
           </p>
         </div>
         {/* Says the figures move by themselves, so a reader does not reload
@@ -236,7 +236,7 @@ function label(r: Row): string {
 }
 
 function summary(c: Record<State, number>): string {
-  return `${c.working} working, ${c.waiting} waiting on approval, ${c.idle} idle`
+  return `${c.working} working, ${c.waiting} paused, ${c.idle} idle`
 }
 
 function rowsOf(agents: Agent[], activity: Activity[]): Row[] {
