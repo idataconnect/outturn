@@ -392,7 +392,7 @@ pub(super) fn projected_for(
             serde_json::from_value(serde_json::Value::Array(parts.clone()))
                 .unwrap_or_else(|_| Vec::new());
 
-        for part in &typed {
+        for (at, part) in typed.iter().enumerate() {
             match part {
                 // Never sent. Thinking is the model talking to itself, and a
                 // model handed its own reasoning back as a past utterance reads
@@ -434,9 +434,20 @@ pub(super) fn projected_for(
                 crate::chat::parts::Part::Steer { id } => {
                     let Some(message) = steer(id) else { continue };
                     flush(&mut open, &mut awaiting, &mut projected);
+                    // Those taken at once are next to each other: whatever the
+                    // model said between two others is between their parts.
+                    let is_steer = |p: &&crate::chat::parts::Part| {
+                        matches!(p, crate::chat::parts::Part::Steer { .. })
+                    };
+                    let before = typed[..at].iter().rev().take_while(is_steer).count();
+                    let after = typed[at + 1..].iter().take_while(is_steer).count();
                     projected.push(serde_json::json!({
                         "role": "user",
-                        "parts": [{"type": "text", "text": format!("[mid-turn message from user] {}", message.content)}],
+                        "parts": [{"type": "text", "text": mid_turn(
+                            &message.content,
+                            before + 1,
+                            before + 1 + after,
+                        )}],
                     }));
                 }
                 // Written by a build that knew something this one does not.
@@ -467,6 +478,20 @@ pub(super) fn projected_for(
     (projected, sources)
 }
 
+/// A message taken mid-turn, the `n`th of `total` taken at once, in the words
+/// the guest gave it then (`injected` in `agents/default/src/lib.rs`). A test
+/// holds the two together.
+fn mid_turn(content: &str, n: usize, total: usize) -> String {
+    if total == 1 {
+        format!("[mid-turn message from user] {content}")
+    } else {
+        format!(
+            "[mid-turn message {n} of {total} from user; respond to each of the {total} in \
+             order] {content}"
+        )
+    }
+}
+
 /// The messages earlier attempts at `prompt` took mid-turn and kept.
 pub(super) fn steers_of(
     messages: &[crate::chat::Message],
@@ -492,6 +517,10 @@ pub(super) fn steers_of(
 /// model then answers the later message in the earlier one's reply and is
 /// told about it a second time. Later messages reach this turn only as
 /// steers, once, or wait for their own turn.
+///
+/// One an earlier attempt at this prompt took, and a model read, is the
+/// exception. It is left out here and put back by `projected_for`, where it was
+/// taken.
 pub(super) fn up_to(
     messages: Vec<crate::chat::Message>,
     prompt: Uuid,
@@ -1295,6 +1324,66 @@ mod projection_tests {
         assert!(wire.contains("It won't suit them."));
         assert!(wire.contains("sleeps 2"));
         assert_well_formed(&projected);
+    }
+
+    /// Messages a resumed turn is shown again are worded as the guest worded them
+    /// when it took them. The guest is another crate compiled to wasm and shares
+    /// no code with this one, so its wording is read from its source here.
+    #[test]
+    fn a_replayed_message_is_worded_as_the_guest_worded_it() {
+        const GUEST: &str = include_str!("../../../../agents/default/src/lib.rs");
+        let injected = &GUEST[GUEST.find("fn injected(").expect("the guest's wording")..];
+        let mut worded = injected
+            .lines()
+            .filter_map(|line| line.trim().split('"').nth(1))
+            .filter(|text| text.starts_with("[mid-turn message"));
+        let worded = worded.find(|t| t.matches("{}").count() == 1).zip(
+            injected
+                .lines()
+                .filter_map(|line| line.trim().split('"').nth(1))
+                .find(|t| t.starts_with("[mid-turn message") && t.matches("{}").count() == 4),
+        );
+        let (one, several) = worded.expect("a wording for one message and one for several");
+        let fill = |template: &str, values: &[&str]| {
+            values
+                .iter()
+                .fold(template.to_string(), |t, v| t.replacen("{}", v, 1))
+        };
+
+        let prompt = message("user", "book a room", serde_json::json!({}));
+        let steers: Vec<crate::chat::Message> = ["a", "b", "c"]
+            .iter()
+            .map(|words| message("user", words, serde_json::json!({})))
+            .collect();
+        let part = |m: &crate::chat::Message| serde_json::json!({"type": "steer", "id": m.id});
+        let text = |t: &str| serde_json::json!({"type": "text", "text": t});
+        let mut reply = message(
+            "assistant",
+            "First.Second.Third.",
+            serde_json::json!({"parts": [
+                text("First."), part(&steers[0]), text("Second."),
+                part(&steers[1]), part(&steers[2]), text("Third."),
+            ]}),
+        );
+        reply.replies_to = Some(prompt.id);
+
+        let (projected, _) = projected_for(&[prompt.clone(), reply], Some(prompt.id), &steers);
+        let said: Vec<&str> = projected
+            .iter()
+            .map(|m| m["parts"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "book a room",
+                "First.",
+                &fill(one, &["a"]),
+                "Second.",
+                &fill(several, &["1", "2", "2", "b"]),
+                &fill(several, &["2", "2", "2", "c"]),
+                "Third.",
+            ]
+        );
     }
 
     /// An attempt cut off by a crash goes back with a note after it, in the
