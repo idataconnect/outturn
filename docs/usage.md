@@ -222,9 +222,10 @@ independently, so work goes ahead only while it is under both. The code is
 `crates/core/src/caps.rs`.
 
 - **A day is UTC**, midnight to midnight, whatever zone anybody is in.
-- **What counts** is input, output and cache writes. Cache reads are left out:
-  on a long conversation they are most of the tokens and a fraction of the
-  cost. Everything in the ledger counts, including naming and summarizing.
+- **What counts** is input, output and cache writes. Output includes thinking,
+  once, as `completion_tokens` does. Cache reads are left out: on a long
+  conversation they are most of the tokens and a fraction of the cost.
+  Everything in the ledger counts, including naming and summarizing.
 - **A call in flight is counted by an estimate.** The gateway sets tokens aside
   in `token_reservations` before it asks a provider: four characters to a
   token, less what the conversation's last call had cached, plus up to 2,048
