@@ -102,7 +102,11 @@ turn is given back, and it refuses again on a latch nobody can see, with the
 approval already gone from the queue. They did exactly what they were asked and
 the conversation stayed dead.
 
-So `should_latch` asks whether any contributor is a suspension. Two stops are
+So `should_latch` asks whether any contributor is a suspension other than a
+daily token cap's. A cap's hold is the whole workspace's or agent's, and nobody
+in the conversation is asked anything: if it spared its conversations from
+latching, releasing a stop taken over a capped workspace would resume all of
+them at once. Two stops are
 still a stop. The stop refuses the turn on its own and lifts of its own accord,
 which is also why such a turn is announced as resumable: telling its reader to
 send a message would have them typing into a conversation that is already coming
@@ -293,7 +297,8 @@ that restarted it is that list with two entries.
 A workspace hold does not latch its sessions when it is taken. Each session
 latches as it next tries to run, which means a workspace with fifty
 conversations has fifty latches only if all fifty were attempted while the hold
-was on.
+was on. A turn a daily token cap had parked counts as attempted: taking the stop
+gives it back to the queue, so that it meets the stop and latches.
 
 This is the right trade -- nothing walks a workspace's sessions on a write, and
 a conversation nobody touched needs no restarting -- but it makes the earlier
@@ -442,6 +447,10 @@ lift between a turn being refused and being parked. The loop deletes the hold
 first and looks for parked turns second; a turn parks first and looks for its
 hold second, and gives itself back where there is none. One of the two always
 sees the other.
+
+A stop over a cap is a stop. It latches the sessions it refuses, and those whose
+turns the cap had already parked, and they stay stopped whichever of the two
+lifts first.
 
 ## Rate limits take inhibitors
 

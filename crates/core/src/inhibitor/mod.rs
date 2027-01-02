@@ -201,6 +201,11 @@ pub fn decide(inhibitors: Vec<Inhibitor>) -> Decision {
 /// latching. It does not need one: the stop itself is what refuses, and it
 /// resumes of its own accord when lifted. Two stops are still a stop.
 ///
+/// A daily token cap's hold does not count as waiting. It is the whole
+/// workspace's or agent's, nobody in the conversation is asked anything, and
+/// were it to spare its conversations from latching, releasing a stop taken
+/// over one would resume them all at once.
+///
 /// A free function rather than a branch inside `worker::inhibited`, because the
 /// branch there is unreachable from a test without a live worker -- and with the
 /// condition inverted, every test in this crate still passed.
@@ -211,7 +216,7 @@ pub fn should_latch(decision: &Decision) -> bool {
     !decision
         .contributors
         .iter()
-        .any(|held| matches!(held.strength, Strength::Suspended))
+        .any(|held| held.strength == Strength::Suspended && held.held_by != crate::caps::HOLDER)
 }
 
 /// Taking a hold.
@@ -397,6 +402,23 @@ mod tests {
             held(Strength::Stopped),
             held(Strength::Stopped),
         ])));
+    }
+
+    /// A daily token cap under a stop leaves it a stop. An approval or a sleep
+    /// still spares the conversation, with a cap beside it or without.
+    #[test]
+    fn a_cap_does_not_spare_a_stopped_conversation() {
+        let cap = || Inhibitor {
+            held_by: crate::caps::HOLDER.into(),
+            ..held(Strength::Suspended)
+        };
+        assert!(should_latch(&decide(vec![cap(), held(Strength::Stopped)])));
+        assert!(!should_latch(&decide(vec![
+            cap(),
+            held(Strength::Suspended),
+            held(Strength::Stopped),
+        ])));
+        assert!(!should_latch(&decide(vec![cap()])));
     }
 
     /// Nothing latches a turn that was not stopped.

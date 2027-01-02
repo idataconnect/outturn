@@ -997,7 +997,9 @@ impl Worker {
                 // did the thing they were asked to do and the conversation
                 // stayed dead.
                 //
-                // Only a suspended hold counts. Two stops are still a stop.
+                // Only a suspended hold counts, and not a daily token cap's,
+                // which is the workspace's state as the stop is. Two stops are
+                // still a stop.
                 //
                 // Through `should_latch` rather than inline: the branch here is
                 // unreachable from a test without a live worker, and a copy of
@@ -1074,19 +1076,25 @@ impl Worker {
         }
     }
 
-    /// Gives a turn just parked back to the queue where nothing holds it.
+    /// Gives a turn just parked back to the queue where nothing holds it, or
+    /// where a stop now does.
     ///
     /// A cap's hold is lifted by a loop, not by somebody reading the
     /// conversation, so it can be lifted between a turn being refused and being
     /// parked. Whoever lifts a hold deletes it first and looks for parked turns
     /// second, so either they find this one or this finds no hold.
+    ///
+    /// A stop can arrive in the same gap, and the turn has to meet it to latch
+    /// its session. Whoever takes one looks for parked turns afterwards, for
+    /// the same reason (`caps::give_back_to_a_stop`).
     pub(crate) async fn resume_if_free(&self, payload: &ChatTurnPayload) {
         let resumed = async {
             let holds = self
                 .inhibitors
                 .covering(payload.workspace_id, payload.agent_id, payload.session_id)
                 .await?;
-            if holds.is_empty() {
+            if holds.is_empty() || crate::inhibitor::should_latch(&crate::inhibitor::decide(holds))
+            {
                 jobs::resume_parked(
                     &self.pool,
                     payload.workspace_id,
@@ -1101,7 +1109,7 @@ impl Worker {
             tracing::warn!(
                 session_id = %payload.session_id,
                 error = %e,
-                "could not check whether a parked turn is still held"
+                "could not check what a parked turn is held by"
             );
         }
     }

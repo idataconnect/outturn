@@ -648,6 +648,48 @@ async fn lift_if_over(
     Ok(true)
 }
 
+/// Gives back the turns a cap parked in `scope`, where a stop has just been
+/// taken over it. Returns how many.
+///
+/// Each is then refused by the stop and latches its session, as a turn waiting
+/// in the queue does. Left parked, it would be missed by a stop released before
+/// the cap's hold lifts, and would carry on by itself afterwards. A turn in a
+/// conversation that is also waiting on an approval or a sleep is left: a stop
+/// does not latch that one.
+pub async fn give_back_to_a_stop(pool: &PgPool, scope: &Scope) -> Result<u64, sqlx::Error> {
+    use crate::jobs::JobState;
+    let (workspace, agent) = match scope {
+        Scope::Workspace { workspace_id } => (*workspace_id, None),
+        Scope::Agent {
+            workspace_id,
+            agent_id,
+        } => (*workspace_id, Some(*agent_id)),
+        // Nothing takes a stop at these.
+        Scope::Platform | Scope::Session { .. } => return Ok(0),
+    };
+    let sql = format!(
+        "update jobs j set state = {pending}, run_after = now(), last_error = null, \
+                updated_at = now() \
+         where j.state = {parked} and j.workspace_id = $1 \
+           and ($2::uuid is null or (j.payload->>'agent_id')::uuid = $2) \
+           and exists (select 1 from token_cap_holds h \
+                        where h.workspace_id = $1 and h.lifted_at is null \
+                          and h.agent_id in ($3, (j.payload->>'agent_id')::uuid)) \
+           and not exists (select 1 from inhibitors i \
+                            where i.level = 'session' and i.strength = 'suspended' \
+                              and i.session_id = (j.payload->>'session_id')::uuid)",
+        pending = JobState::Pending.quoted(),
+        parked = JobState::Parked.quoted()
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(workspace)
+        .bind(agent)
+        .bind(Uuid::nil())
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
 /// Whether daily token caps are all that holds a piece of work, so that it
 /// carries on once there are tokens again. False where nothing holds it.
 pub fn only_caps(holds: &[Inhibitor]) -> bool {

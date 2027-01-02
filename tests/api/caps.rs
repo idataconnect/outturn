@@ -1342,6 +1342,116 @@ async fn a_gateway_with_no_database_says_caps_are_not_checked() {
     finish!(h);
 }
 
+async fn latched(pool: &PgPool, session: Uuid) -> bool {
+    sqlx::query_scalar("select stopped_at is not null from agent_sessions where id = $1")
+        .bind(session)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Stops the workspace as its admin does, and returns the hold.
+async fn stop(h: &Harness, s: &Space) -> Uuid {
+    let (status, body) = h
+        .post(
+            "/v1/workspace/stop",
+            Some(&s.admin),
+            r#"{"reason":"stopped by an admin"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    id_in(&body)
+}
+
+async fn release(h: &Harness, s: &Space, hold: Uuid) {
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/inhibitors/{hold}"))
+        .header("authorization", format!("Bearer {}", s.admin))
+        .body(Body::empty())
+        .expect("request");
+    assert_eq!(h.send(req).await.0, StatusCode::NO_CONTENT);
+}
+
+/// A stop over a workspace that has reached its cap is a stop: the sessions it
+/// refuses stay stopped until a person says something, whichever of the two
+/// lifts first, and whether the turn met the cap before the stop or after it.
+#[tokio::test]
+async fn a_stop_latches_under_a_cap() {
+    for parked_first in [true, false] {
+        for stop_lifts_first in [true, false] {
+            let case = format!("parked first: {parked_first}, stop first: {stop_lifts_first}");
+            let h = harness_or_skip!();
+            let s = a_space(&h).await;
+            let session = a_session(&h, &s, s.agent).await;
+            let pool = &h.db.pool;
+            cap_workspace(&h, &s, 100).await;
+            spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+
+            let hold = if parked_first {
+                say(&h, &s, session, "one").await;
+                assert!(nothing_to_take(&h, &s).await);
+                assert!(!latched(pool, session).await, "{case}: a cap latched");
+                stop(&h, &s).await
+            } else {
+                let hold = stop(&h, &s).await;
+                say(&h, &s, session, "one").await;
+                hold
+            };
+            assert!(nothing_to_take(&h, &s).await, "{case}");
+            assert!(
+                latched(pool, session).await,
+                "{case}: the stop did not latch"
+            );
+
+            let lift_cap = async || {
+                cap_workspace(&h, &s, 1_000_000).await;
+                assert_eq!(caps::review(pool, Timestamp::now()).await.unwrap(), 1);
+            };
+            if stop_lifts_first {
+                release(&h, &s, hold).await;
+                assert!(nothing_to_take(&h, &s).await, "{case}");
+                lift_cap().await;
+            } else {
+                lift_cap().await;
+                assert!(nothing_to_take(&h, &s).await, "{case}");
+                release(&h, &s, hold).await;
+            }
+            assert!(
+                nothing_to_take(&h, &s).await,
+                "{case}: it resumed by itself"
+            );
+
+            say(&h, &s, session, "carry on").await;
+            assert!(
+                take(&h, &s).await.is_some(),
+                "{case}: nobody can restart it"
+            );
+            finish!(h);
+        }
+    }
+}
+
+/// A stop taken while a turn was being refused by a cap is not missed: the turn
+/// is parked with the stop already in place, and still latches.
+#[tokio::test]
+async fn a_stop_taken_as_a_cap_parks_a_turn_latches() {
+    let h = harness_or_skip!();
+    let s = a_space(&h).await;
+    let session = a_session(&h, &s, s.agent).await;
+    let pool = &h.db.pool;
+    cap_workspace(&h, &s, 100).await;
+    say(&h, &s, session, "one").await;
+    let turn = take(&h, &s).await.expect("a turn");
+    spend(pool, &s, s.agent, session, [100, 0, 0, 0]).await;
+    let why = held(admit(pool, &s, session, Timestamp::now()).await);
+    stop(&h, &s).await;
+    report(&h, &s, &turn, &[done("", Some(&why))]).await;
+    assert!(nothing_to_take(&h, &s).await);
+    assert!(latched(pool, session).await);
+    finish!(h);
+}
+
 /// The platform's row is the default for workspaces, not a cap on the platform:
 /// an operator testing a model is never refused by it.
 #[tokio::test]
